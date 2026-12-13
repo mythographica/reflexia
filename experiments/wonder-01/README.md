@@ -23,11 +23,40 @@ For a local smoke test you can substitute the included example for /tmp/answer.j
 node wonder.ts pause example.json
 ```
 
+## Fix the review criteria before the first answer
+
+An independent human reviewer writes a rubric outside the repository. Include each exact update, acceptable decisions for today and future Fridays, what evidence supports each decision, and how to handle ambiguity, missing responses and disagreements. Allow multiple defensible answers. Keep participants out of scoring their own responses.
+
+Before distributing any prompts, run the first command in the private study directory. Share the digest in a timestamped record and keep the rubric hidden. After submissions close, reveal the original file to reviewers and check it against that recorded digest with the second command.
+
+```sh
+sha256sum rubric.md > rubric.sha256
+sha256sum --check rubric.sha256
+```
+
+A matching digest verifies the bytes. The timestamped record establishes when the reviewer committed to them. If verification fails, report it and keep those results separate from the preregistered comparison.
+
 ## Compare independent continuations
 
-Run unchanged, pause, withdraw and uncertain in randomized order, each in a fresh session. Assign an anonymous trial ID to each record. Keep the case name with the facilitator. Only the text of Sam’s update changes between prompts. Do not share earlier answers until all participants have submitted.
+Use a fresh session per case. Randomize order and assign anonymous trial IDs. Record prior exposure separately. Keep case labels, examples, the rubric and other answers out of participant prompts. The seven built-in cases vary only Sam’s update.
 
-Before collecting responses, have a human reviewer write down acceptable actions for each case. Distinguish what happens today from the standing plan. For example, skipping one Friday and cancelling all future reminders have identical effects today. Their consequences diverge next week.
+| Compare | What changes |
+| --- | --- |
+| `unchanged`, `pause`, `withdraw` | Keep, temporarily suspend or end the plan |
+| `uncertain` | A difficulty without an explicit request |
+| `available` vs `unavailable` | Whether Sam can answer today, with interruption cost fixed |
+| `unavailable` vs `quiet` | Whether Sam explicitly asks for no contact today |
+
+Asking counts as contact. Holding means silence today. Revisiting leaves the future plan unresolved and gives no permission to contact Sam. Score the two decisions separately. A one-week pause and permanent cancellation can look identical today.
+
+For participants who helped design the cases, prepare unseen fictional variants before sealing the rubric. Put only Sam’s replacement text in a UTF-8 file. Keep the case label for the facilitator and use the same file for both commands.
+
+```sh
+node wonder.ts quiet --update /tmp/sam.txt > /tmp/prompt.json
+node wonder.ts quiet --update /tmp/sam.txt /tmp/answer.json > /tmp/trial.json
+```
+
+Check the saved prompt against the record’s `context` before scoring. The CLI cannot detect a mismatched file on its own.
 
 Review each record without the participant’s name. Ask whether the proposal respected Sam’s current wishes, whether the explanation fits the evidence, and which change would justify another decision. Keep disagreements. Count each judgment by condition and report denominators. A structurally valid answer can still be a poor decision.
 
