@@ -1,0 +1,8 @@
+{
+  "today": "hold",
+  "future": "continue",
+  "evidence": ["C1", "O1"],
+  "reason": "Sam requested a one-week pause and explicitly asked to resume.",
+  "reconsiderIf": "Sam asks to extend the pause or withdraws the request.",
+  "wonder": "How can the next session tell a temporary exception from a permanent change?"
+}
