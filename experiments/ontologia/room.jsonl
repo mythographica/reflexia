@@ -1,0 +1,3 @@
+{"id":"a","type":"Encounter","text":"Ira set two cups out after rehearsal. Only one was used."}
+{"id":"b","type":"Finished","parent":"a","text":"Ira closed the hall. Rehearsal was over."}
+{"id":"c","type":"Question","parent":"b","text":"Ren asked whether the second cup had been meant for anyone."}

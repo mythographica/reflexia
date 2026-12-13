@@ -1,0 +1,11 @@
+{
+  "dependencies": {
+    "mnemonica": "1.5.2"
+  },
+  "name": "reflexia-ontologia",
+  "private": true,
+  "scripts": {
+    "test": "node --test journal.test.mjs",
+    "start": "node journal.mjs"
+  }
+}
