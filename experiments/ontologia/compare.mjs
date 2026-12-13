@@ -23,3 +23,20 @@ console.log('After replay:');
 for (const id of ['dinner', 'shift', 'invitation', 'surprise']) {
   console.log(id, path, restored.interpret(id, path).result ?? 'unknown');
 }
+
+// A promise and an assessment of what is still owed are different fields.
+// The participant supplies the assessment. Attendance alone does not set it.
+const promise = restored.observe('promise', { promisedToAttend: true, owed: true });
+const outstanding = restored.proposeType({
+  name: 'Outstanding', parent: path, origin: 'promise',
+  meaning: 'The promised attendance is still owed.', requires: { owed: true }
+}).define('Keep the original promise visible after discharge.');
+restored.observe('attended', { attended: true }, 'promise');
+restored.observe('fulfilled', { owed: false }, 'attended');
+restored.observe('disputed', { owed: undefined }, 'attended');
+console.log('After revisions (each row is a separate recorded perspective):');
+for (const id of [promise.id, 'attended', 'fulfilled', 'disputed']) {
+  const view = restored.interpret(id, 'Experience').instance;
+  console.log(id, { promised: view.promisedToAttend, ownsOwed: Object.hasOwn(view, 'owed'),
+    outstanding: restored.interpret(id, outstanding).result ?? 'unknown' });
+}

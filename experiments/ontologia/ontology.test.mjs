@@ -101,3 +101,67 @@ test('changing inputs or exported history cannot change earlier claims', () => {
   assert.equal(book.interpret('one', 'Experience.Expectation').result, true);
   assert.equal(book.history()[1].spec.requires.expected, true);
 });
+
+test('repeated revisions shadow a read-only field, including undefined, across replay', () => {
+  const book = ontology();
+  const a = book.observe('a', { field: 'reserved', promised: true });
+  const b = book.observe('b', { field: 2 }, 'a');
+  const c = book.observe('c', {}, 'b');
+  const d = book.observe('d', { field: undefined }, 'c');
+  const e = book.observe('e', {}, 'd');
+  assert.equal(a.field, 'reserved');
+  assert.equal(b.field, 2);
+  assert.equal(c.field, 2);
+  assert.equal(Object.hasOwn(c, 'field'), false);
+  assert.equal(Object.hasOwn(d, 'field'), true);
+  assert.equal(d.field, undefined);
+  assert.equal(e.field, undefined);
+  assert.equal(e.promised, true);
+  assert.equal(mnemonica.utils.parent(d), c);
+  assert.equal(mnemonica.getProps(b).__type__, mnemonica.getProps(d).__type__);
+  assert.throws(() => { a.field = 0; }, TypeError);
+
+  const copy = replay(JSON.parse(JSON.stringify(book.history())));
+  const at = id => copy.interpret(id, 'Experience').instance;
+  assert.equal(Object.hasOwn(at('d'), 'field'), true);
+  assert.equal(Object.hasOwn(at('e'), 'field'), false);
+  assert.equal(at('e').field, undefined);
+  assert.equal(at('c').field, 2);
+  const two = { name: 'Pair', origin: 'b', meaning: 'Two places', requires: { field: 2 } };
+  const path = copy.proposeType(two).define('Use the count');
+  assert.equal(copy.interpret('a', path).result, false);
+  assert.equal(copy.interpret('c', path).instance.field, 2);
+  assert.equal(copy.interpret('d', path).result, null);
+  const other = copy.proposeType({ ...two, name: 'Reserved', requires: { field: 'reserved' } });
+  const pair = other.compare().comparisons.find(x => x.path === path);
+  assert.deepEqual(pair.unknown, ['d','e']);
+  assert.deepEqual(pair.counterexamples.map(x => x.id), ['a','b','c']);
+});
+
+test('the promise survives discharge and branches stay independent', () => {
+  const book = ontology();
+  book.observe('promise', { promised: true, owed: true });
+  const path = book.proposeType({ name: 'Duty', origin: 'promise', meaning: 'Outstanding',
+    requires: { promised: true, owed: true } }).define('Check the current obligation');
+  book.observe('fulfilled', { owed: false }, 'promise');
+  book.observe('unclear', { owed: undefined }, 'promise');
+  book.observe('stillOpen', {}, 'promise');
+  for (const version of [book, replay(JSON.parse(JSON.stringify(book.history())))]) {
+    assert.equal(version.interpret('promise', path).result, true);
+    assert.equal(version.interpret('fulfilled', path).result, false);
+    assert.equal(version.interpret('fulfilled', 'Experience').instance.promised, true);
+    assert.equal(version.interpret('unclear', path).result, null);
+    assert.equal(version.interpret('stillOpen', path).result, true);
+  }
+});
+
+test('invalid revisions and ambiguous masks are rejected', () => {
+  const book = setup();
+  const before = book.history();
+  assert.throws(() => book.observe('bad', {}, 'missing'), /Unknown parent/);
+  for (const bad of [{ then: true }, { id: 'x' }, { field: NaN }, { field: {} }])
+    assert.throws(() => book.observe('bad', bad, 'one'));
+  assert.throws(() => book.proposeType({ ...seed, name: 'Revision' }), /Reserved/);
+  assert.deepEqual(book.history(), before);
+  assert.throws(() => replay([{ ...before[0], masked: ['expected'] }]), /masked/);
+});
