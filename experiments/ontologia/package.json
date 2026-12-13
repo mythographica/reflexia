@@ -5,7 +5,8 @@
   "name": "reflexia-ontologia",
   "private": true,
   "scripts": {
-    "test": "node --test journal.test.mjs",
-    "start": "node journal.mjs"
+    "test": "node --test journal.test.mjs ontology.test.mjs",
+    "start": "node journal.mjs",
+    "compare": "node compare.mjs"
   }
 }
