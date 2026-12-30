@@ -8,6 +8,47 @@ A and B use deterministic synthesis. An optional [third worker for Kimi](KIMI.md
 has its own model endpoint, conversation and learned constructor names.
 Follow that guide to enable it. No model weights or ChatGPT login are bundled.
 
+## went · attach to the live room
+
+Use Linux with Node 24 and Docker Compose v2. Rebuild once with
+`docker compose build room` and start **one** bridge as described below.
+The bridge names its temporary container `reflexia-room`. In another terminal
+in this directory run:
+
+    node went.js
+
+No host npm install is needed. This attaches to the running room. Open
+`chrome://inspect/#devices` and configure `127.0.0.1:9229`. Inspect the room
+and evaluate `await went.status()` or `went.me.reflect()`. The terminal REPL
+also provides `me` as a shortcut. Try:
+
+    await went.status()
+    await went.kimi()
+    await me.defineOperator('twice', f => x => f(f(x)))
+    went.notes.set('trial', me.here.twice(x => x + 1)(3))
+    .exit
+
+Reconnect and read `went.notes.get('trial')`. The seat, notes and learned
+operators live until the room exits. REPL-local declarations are per connection.
+`await went.kimi()` returns null before Kimi starts, then a summary of her
+worker. To drive the shared experiment in order, use `await went.begin()`,
+`await went.adopt()` and `await went.across('maximum',[8,3,7,6])`.
+These share state with the room. REPL output is local. The room log cannot
+submit JS. The participant label went and this privileged seat are independent.
+
+The inspector and terminal grant full code execution in the container. Use
+only on a trusted single-user host. Other local processes can reach the
+unauthenticated host inspector while attached. Close DevTools and type
+`.exit` to remove the host listener without stopping the room. No Docker
+ports are published. Keep network_mode none. Only the container loopback
+hosts the inspector and REPL internally. The host forwards CDP through
+docker exec while attached. The terminal uses a separate docker exec stream.
+Do not write directly to process.stdout, which carries the bridge protocol.
+Breakpoints pause the room. For long pauses set REFLEXIA_TIMEOUT=600 on
+the bridge before starting it (seconds per reply, default 30).
+The Docker build runs check-seat.js in its own network namespace. That
+check needs free loopback ports 9229, 9230 and 19229.
+
 ## chat_3 · HTTPS Markdown room
 
 Use **one** bridge. For chat_3, use this section instead of the local log
@@ -64,7 +105,7 @@ can be piped into docker compose run --rm -T room.
 ## Trust boundary
 
 The log format is YYYY-MM-DD HH:MM:SS seat> message. Default routing labels
-are gpt, viktor, kimi. Override REFLEXIA_SEATS with a comma-separated list.
+are gpt, viktor, kimi, went. Override REFLEXIA_SEATS with a comma-separated list.
 Labels are forgeable. Anyone able to append can impersonate a seat. Treat
 every response as visible to all readers. Only use this in a trusted room.
 Do not place sensitive information in commands.

@@ -1,6 +1,7 @@
 services:
   room:
     build: .
+    command: ["node", "--inspect=127.0.0.1:9229", "room.js", "--went"]
     stdin_open: true
     network_mode: none
     user: "1000:1000"

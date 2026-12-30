@@ -96,12 +96,38 @@ async function room() {
     }
     return 'Phase '+phase+'. Use Status, Begin, Adopt, then Across maximum [8,3,7,6].';
   }
+  // Share one serialized queue between the host and local operator.
+  let tail=Promise.resolve();
+  function serial(fn){
+    const job=tail.then(fn);
+    tail=job.catch(()=>{});
+    return job;
+  }
+  let detach;
+  if(process.argv.includes('--went')){
+    // Reserve stdout for the transport, including while using DevTools.
+    globalThis.console=new (require('node:console').Console)(process.stderr);
+    detach=require('./seat').seat({host:'127.0.0.1',port:9230},{
+      status:()=>serial(async()=>JSON.parse(await handle('Status'))),
+      kimi:()=>serial(async()=>kimi?(await kimi.call('Kimi',{type:'inspect'})).result:null),
+      begin:()=>serial(()=>handle('Begin')),
+      adopt:()=>serial(()=>handle('Adopt')),
+      across:(op,xs)=>serial(async()=>{
+        if(!['add','subtract','multiply','minimum','maximum'].includes(op) ||
+            !Array.isArray(xs)||xs.length>32||!xs.every(Number.isFinite))
+          throw TypeError('Expected an operand and numeric series');
+        const result=await handle('Across '+op+' '+JSON.stringify(xs));
+        if(!result.startsWith('[')) throw Error(result);
+        return JSON.parse(result);
+      })
+    });
+  }
   try {
     for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})) {
-      if(line.length>(line.startsWith('!kimi ')?65536:512)) {console.log('Command too long');continue;}
-      console.log(await handle(line));
+      if(line.length>(line.startsWith('!kimi ')?65536:512)) {process.stdout.write('Command too long\n');continue;}
+      process.stdout.write((await serial(()=>handle(line)))+'\n');
     }
-  } finally {await Promise.all([a.close(),b.close(),kimi?.close()]);}
+  } finally {detach?.();await Promise.all([a.close(),b.close(),kimi?.close()]);}
 }
 if(!isMainThread)worker();
 else room().catch(()=>{console.error('Room stopped. Restart from ready.');process.exitCode=1;});

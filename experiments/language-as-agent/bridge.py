@@ -38,7 +38,7 @@ def say(log, text):
 
 def request(child, command, limit=2048):
     child.stdin.write(command + b'\n')
-    if not select.select([child.stdout], [], [], 30)[0]:
+    if not select.select([child.stdout], [], [], float(os.getenv('REFLEXIA_TIMEOUT','30')))[0]:
         raise TimeoutError('Room timed out')
     reply = child.stdout.readline(limit+1)
     if not reply.endswith(b'\n'):
@@ -112,8 +112,8 @@ if __name__ == '__main__':
     path = Path(os.environ['CHAT_LOG']).resolve(strict=True)
     if not path.is_file():
         sys.exit('CHAT_LOG must be an existing log file')
-    seats = {s.strip().encode('ascii') for s in os.getenv('REFLEXIA_SEATS','gpt,viktor,kimi').split(',')}
+    seats = {s.strip().encode('ascii') for s in os.getenv('REFLEXIA_SEATS','gpt,viktor,kimi,went').split(',')}
     try:
-        run(path, seats, ['docker','compose','run','--rm','-T','room'])
+        run(path, seats, ['docker','compose','run','--rm','-T','--name','reflexia-room','room'])
     except KeyboardInterrupt:
         pass

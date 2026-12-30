@@ -97,7 +97,7 @@ if __name__=='__main__':
     chat = Chat()
     seats = {s.strip() for s in os.getenv('REFLEXIA_SEATS','astra,gpt,went,kimi,viktor').split(',')}
     model = Model() if os.getenv('KIMI_CHAT_URL') else None
-    child = subprocess.Popen(['docker','compose','run','--rm','-T','room'],cwd=HERE,
+    child = subprocess.Popen(['docker','compose','run','--rm','-T','--name','reflexia-room','room'],cwd=HERE,
         stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=0,
         env={k:v for k,v in os.environ.items() if not k.startswith(('CHAT3_','KIMI_'))})
     try:

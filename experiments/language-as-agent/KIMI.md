@@ -16,7 +16,7 @@ there. The following loopback values are examples. No default provider is used.
 
     export KIMI_CHAT_URL=http://127.0.0.1:8080/v1/chat/completions
     export KIMI_MODEL=your-served-model-id
-    export KIMI_SEATS=viktor,kimi,gpt
+    export KIMI_SEATS=went,viktor,kimi,gpt,astra
     export KIMI_MAX_CALLS=24
     docker compose build room
     python3 bridge.py
