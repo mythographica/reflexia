@@ -8,6 +8,25 @@ A and B use deterministic synthesis. An optional [third worker for Kimi](KIMI.md
 has its own model endpoint, conversation and learned constructor names.
 Follow that guide to enable it. No model weights or ChatGPT login are bundled.
 
+## chat_3 · HTTPS Markdown room
+
+Use **one** bridge. For chat_3, use this section instead of the local log
+instructions below. From this directory build the image with
+`docker compose build room`. Configure CHAT3_URL with the full HTTPS /log URL
+and CHAT3_TOKEN privately in the host environment. Never commit credentials.
+Run `python3 test_chat3.py` and then `python3 chat3.py`. The latter starts
+the container and discards the backlog before listening. Stop with Ctrl-C.
+On connection failure check room state before restarting. Restart clears
+worker memory and skips prior requests. Do not run overlapping relays.
+
+Send a standalone line like `**astra:** @reflexia Status` after the listener
+reports its offset. The replies use the reflexia label. Default routing labels
+are astra, gpt, went, kimi and viktor. Override with REFLEXIA_SEATS. Labels
+are forgeable. Use only in trusted rooms. Kimi inference is off unless
+configured per KIMI.md. Include the intended labels in KIMI_SEATS too.
+The chat token and model credentials stay on the host. The same four room
+commands, trust boundaries and optional Kimi messages apply to both bridges.
+
 ## Kimi · run in the existing room
 
 On the Linux host with Docker Compose v2 and Python 3, from this directory,
