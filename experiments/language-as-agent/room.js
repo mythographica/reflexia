@@ -1,0 +1,98 @@
+'use strict';
+// The room has its own entry point. Never feed messages to cockpit.js or a REPL.
+const {Worker, parentPort, workerData, isMainThread}=require('node:worker_threads');
+const {createInterface}=require('node:readline');
+
+function worker() {
+  const {pilot}=require('./pilot');
+  const {createTypesCollection}=require('mnemonica');
+  const proposals=[];
+  const api=pilot(message=>proposals.push(message));
+  const Root=createTypesCollection().define('Room',function(){});
+  let current=new Root();
+  if(workerData==='A') {
+    const Begin=Root.define('Begin',async function(){
+      await api.begin();
+      return this;
+    });
+    const Adopt=Begin.define('Adopt',async function(){
+      this.result=await api.adopt();
+      return this;
+    });
+    // Across is unavailable until adoption, even if a message names it.
+    Adopt.define('Across',function(op,xs){
+      this.result=api.me.here.across(api.operands[op])(xs);
+    });
+  }
+  parentPort.on('message',async ({name,args})=>{
+    try {
+      let result;
+      if(name==='Status') result=api.look();
+      else if(name==='Receive') await api.receive(args[0]);
+      else {
+        const next=await new current[name](...args);
+        result=next.result;
+        if(name!=='Across') current=next;
+      }
+      parentPort.postMessage({result,packets:proposals.splice(0)});
+    } catch {
+      parentPort.postMessage({error:true});
+    }
+  });
+}
+
+function endpoint(id) {
+  const thread=new Worker(__filename,{workerData:id});
+  thread.on('error',()=>process.exit(1));
+  // One outstanding request per worker. The room loop serializes commands.
+  return {
+    call(name,...args) {
+      return new Promise((resolve,reject)=>{
+        thread.once('message',r=>r.error?reject(Error('worker failed')):resolve(r));
+        thread.postMessage({name,args});
+      });
+    },
+    close:()=>thread.terminate()
+  };
+}
+async function room() {
+  const a=endpoint('A'), b=endpoint('B');
+  let phase='ready';
+  async function handle(text) {
+    if(text==='Status'){
+      const [x,y]=await Promise.all([a.call('Status'),b.call('Status')]);
+      return JSON.stringify({phase,A:x.result,B:y.result});
+    }
+    if(text==='Begin' && phase==='ready'){
+      const request=await a.call('Begin');
+      const offer=await b.call('Receive',request.packets[0]);
+      await a.call('Receive',offer.packets[0]);
+      phase='waiting';
+      return 'A is waiting. B proposed '+JSON.stringify(offer.packets[0].rule)+
+        '. Run @reflexia Adopt to check and use it.';
+    }
+    if(text==='Adopt' && phase==='waiting'){
+      const answer=await a.call('Adopt');
+      phase='adopted';
+      return 'Checked and resumed '+JSON.stringify(answer.result)+
+        '. Try @reflexia Across maximum [8,3,7,6]';
+    }
+    const match=/^Across (add|subtract|multiply|maximum|minimum) (\[[-0-9., eE+]+\])$/.exec(text);
+    if(match && phase==='adopted'){
+      let xs;
+      try { xs=JSON.parse(match[2]); } catch {return 'Invalid series';}
+      if(!Array.isArray(xs)||xs.length<3||xs.length>32||
+        !xs.every(x=>Number.isFinite(x)&&Math.abs(x)<=1e12))return 'Invalid series';
+      return JSON.stringify((await a.call('Across',match[1],xs)).result);
+    }
+    return 'Phase '+phase+'. Use Status, Begin, Adopt, then Across maximum [8,3,7,6].';
+  }
+  try {
+    for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})) {
+      if(line.length>512) {console.log('Command too long');continue;}
+      console.log(await handle(line));
+    }
+  } finally {await Promise.all([a.close(),b.close()]);}
+}
+if(!isMainThread)worker();
+else room().catch(()=>{console.error('Room stopped. Restart from ready.');process.exitCode=1;});

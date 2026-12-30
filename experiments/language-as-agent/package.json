@@ -1,0 +1,28 @@
+{
+  "name": "language-as-agent",
+  "version": "0.4.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "start": "node cockpit.js",
+    "live": "node live.js",
+    "original": "node demo.js",
+    "test": "node --test",
+    "replay": "node session.js",
+    "demo": "node cockpit.js --demo",
+    "build": "c++ -O2 -std=c++17 -fPIC -shared -I node_modules/node-api-headers/include dispatch.cc -o dispatch.node",
+    "native": "node native.js"
+  },
+  "keywords": [],
+  "author": "",
+  "type": "commonjs",
+  "dependencies": {
+    "@mnemonica/tactica": "0.5.8",
+    "mnemonica": "1.5.3",
+    "typeomatica": "0.3.67"
+  },
+  "private": true,
+  "devDependencies": {
+    "node-api-headers": "1.9.0"
+  }
+}
