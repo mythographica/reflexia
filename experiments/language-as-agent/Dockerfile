@@ -8,6 +8,6 @@ RUN npm run build && npm test && npm prune --omit=dev --ignore-scripts --no-audi
 FROM node:24-bookworm-slim
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
-COPY package.json index.js synthesis.js pilot.js operators.js room.js ./
+COPY package.json index.js synthesis.js pilot.js operators.js kimi.js room.js ./
 USER node
 CMD ["node","room.js"]

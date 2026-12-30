@@ -1,4 +1,5 @@
 """Local CHAT_LOG adapter. No chat log, seat credentials or shell in the data path to Docker."""
+from model import Model
 import datetime
 import fcntl
 import json
@@ -35,31 +36,43 @@ def say(log, text):
         writer.write(f'{stamp} reflexia> {text}\n'.encode())
 
 
-def request(child, command):
+def request(child, command, limit=2048):
     child.stdin.write(command + b'\n')
     if not select.select([child.stdout], [], [], 30)[0]:
         raise TimeoutError('Room timed out')
-    reply = child.stdout.readline(2049)
+    reply = child.stdout.readline(limit+1)
     if not reply.endswith(b'\n'):
         raise RuntimeError('No valid room reply')
-    return reply[:-1].decode('ascii')
+    return reply[:-1].decode('utf8')
 
 
 def run(log, seats, command):
+    model = Model() if os.getenv('KIMI_CHAT_URL') else None
     with log.open('rb') as reader:
         # Keep a single responder per log, independent of chat's append locks.
         lockfile = Path(os.environ.get('XDG_RUNTIME_DIR') or Path.home()) / '.reflexia-room.lock'
         with lockfile.open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             child = subprocess.Popen(command, cwd=HERE, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, bufsize=0)
+                                     stdout=subprocess.PIPE, bufsize=0,
+                                     env={k:v for k,v in os.environ.items() if not k.startswith('KIMI_')})
+            def exchange(data):
+                frame = b'!kimi ' + json.dumps(data).encode()
+                return json.loads(request(child, frame, 131072))
+            def answer(text):
+                if text:
+                    say(log, 'Kimi | ' + text)
             try:
                 if json.loads(request(child, b'Status'))['phase'] != 'ready':
                     raise RuntimeError('Unexpected room state')
                 reader.seek(0, 2)
                 print('Listening for new @reflexia commands', flush=True)
                 skip = False
+                if model:
+                    print('Kimi endpoint enabled', flush=True)
                 while child.poll() is None:
+                    if model:
+                        answer(model.poll(exchange))
                     if log.stat().st_ino != os.fstat(reader.fileno()).st_ino or log.stat().st_size < reader.tell():
                         raise RuntimeError('Log changed. Restart the bridge.')
                     start = reader.tell()
@@ -77,8 +90,16 @@ def run(log, seats, command):
                     body = parse(line, seats)
                     if body:
                         say(log, request(child, body))
+                    elif model and len(line)<=600:
+                        match = PREFIX.fullmatch(line.rstrip(b'\r\n'))
+                        if match and match[1] in seats and match[1]!=b'reflexia' and match[2].startswith(b'Kimi '):
+                            text = match[2][5:].decode('utf8','replace').strip()
+                            if text:
+                                answer(model.start(match[1].decode(), text, exchange))
                 raise RuntimeError('Room exited')
             finally:
+                if model:
+                    model.pool.shutdown(wait=False, cancel_futures=True)
                 child.stdin.close()
                 try:
                     child.wait(timeout=5)

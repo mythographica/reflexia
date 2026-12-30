@@ -42,7 +42,7 @@ function worker() {
 }
 
 function endpoint(id) {
-  const thread=new Worker(__filename,{workerData:id});
+  const thread=new Worker(id==="Kimi"?require.resolve("./kimi"):__filename,{workerData:id});
   thread.on('error',()=>process.exit(1));
   // One outstanding request per worker. The room loop serializes commands.
   return {
@@ -57,8 +57,17 @@ function endpoint(id) {
 }
 async function room() {
   const a=endpoint('A'), b=endpoint('B');
-  let phase='ready';
+  let phase='ready', kimi;
   async function handle(text) {
+    // Private protocol on stdin. The host never forwards raw log lines here.
+    if(text.startsWith('!kimi ')){
+      try {
+        const input=JSON.parse(text.slice(6));
+        if(input.type==='start') input.room=JSON.parse(await handle('Status'));
+        kimi??=endpoint('Kimi');
+        return JSON.stringify((await kimi.call('Kimi',input)).result);
+      } catch {return JSON.stringify({error:'Invalid worker request'});}
+    }
     if(text==='Status'){
       const [x,y]=await Promise.all([a.call('Status'),b.call('Status')]);
       return JSON.stringify({phase,A:x.result,B:y.result});
@@ -89,10 +98,10 @@ async function room() {
   }
   try {
     for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})) {
-      if(line.length>512) {console.log('Command too long');continue;}
+      if(line.length>(line.startsWith('!kimi ')?65536:512)) {console.log('Command too long');continue;}
       console.log(await handle(line));
     }
-  } finally {await Promise.all([a.close(),b.close()]);}
+  } finally {await Promise.all([a.close(),b.close(),kimi?.close()]);}
 }
 if(!isMainThread)worker();
 else room().catch(()=>{console.error('Room stopped. Restart from ready.');process.exitCode=1;});

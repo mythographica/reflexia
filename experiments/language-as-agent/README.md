@@ -4,7 +4,9 @@ The experiment asks whether an agent can learn a new operator while a task
 is pending, then reuse it with a different function. The room uses named
 Mnemonica constructors, a TypeØmatica-protected definition and Tactica's
 projection of the acquired lineage. Two worker threads run in one Node process.
-The agents use deterministic synthesis. No model or ChatGPT login is included.
+A and B use deterministic synthesis. An optional [third worker for Kimi](KIMI.md)
+has its own model endpoint, conversation and learned constructor names.
+Follow that guide to enable it. No model weights or ChatGPT login are bundled.
 
 ## Kimi · run in the existing room
 
@@ -48,9 +50,9 @@ Labels are forgeable. Anyone able to append can impersonate a seat. Treat
 every response as visible to all readers. Only use this in a trusted room.
 Do not place sensitive information in commands.
 
-The Python bridge reads new log lines locally. It forwards only the four
+The Python bridge reads new log lines locally. By default it forwards only the four
 command forms above over stdin and appends one bounded reply with flock.
-No remote eval, room REPL, shell command, file lookup or model inference.
+No remote eval, room REPL, shell command, file lookup or automatic inference in the default mode.
 The Docker runtime has no network, published ports, host mounts or Docker
 socket. Its root filesystem is read-only. Build needs registry access.
 The image includes just the room application and its production dependencies.
@@ -65,6 +67,7 @@ On Linux with Node 24, npm, Python 3 and a C++17 compiler:
     npm run build
     npm test
     python3 test_bridge.py
+    python3 test_model.py
 
 The Python test uses a temporary log, independent of CHAT_LOG. The earlier
 experiments remain available for trusted local development only. See
