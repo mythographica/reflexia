@@ -46,6 +46,9 @@ function createTui(options = {}) {
       });
       attachmentsState.images = [];
     });
+    rl.on('SIGINT', () => {
+      if (options.onQuit) Promise.resolve(options.onQuit()).catch(() => {});
+    });
     rl.on('close', () => {
       if (closed) return;
       closed = true;
@@ -97,6 +100,7 @@ function createTui(options = {}) {
   let inPaste = false;
   let pasteChunks = [];
   let ctrlVBusy = false;
+  let lastCtrlCTime = 0;
   let editorOnScreen = false;
   let editorCurPhysRow = 0;
   let redrawHandle = null;
@@ -274,7 +278,7 @@ function createTui(options = {}) {
 
     if (text.trim() || attached.length) {
       Promise.resolve(onLine(text, attached)).catch(e => {
-        writeLine('(handler error: ' + String(e && e.message || e) + ')', ansi.red);
+        writeLineTty('(handler error: ' + String(e && e.message || e) + ')', ansi.red);
       });
     }
   }
@@ -326,7 +330,7 @@ function createTui(options = {}) {
         redrawNow();
         return;
       } catch (e) {
-        writeLine('(image save failed: ' + e.message + ')', ansi.yellow);
+        writeLineTty('(image save failed: ' + e.message + ')', ansi.yellow);
         return;
       }
     }
@@ -335,7 +339,7 @@ function createTui(options = {}) {
       redrawNow();
       return;
     }
-    writeLine('(clipboard: ' + String((clip && clip.error) || 'empty') + ')', ansi.yellow);
+    writeLineTty('(clipboard: ' + String((clip && clip.error) || 'empty') + ')', ansi.yellow);
   }
 
   function onKeypress(str, key) {
@@ -356,14 +360,21 @@ function createTui(options = {}) {
     if (key.name === 'paste-end') return;
 
     if (key.ctrl && key.name === 'c') {
-      if (lines.some(l => l.length) || pendingImages.length) {
-        lines = ['']; curRow = 0; curCol = 0; pendingImages = []; savedDraft = null;
-        redrawNow();
-      } else if (options.onInterrupt) {
-        options.onInterrupt();
-      } else {
-        writeLine('(Ctrl+C: draft clear; type /quit to exit)', ansi.yellow);
+      const now = Date.now();
+      const busyNow = options.isBusy ? Boolean(options.isBusy()) : false;
+      if (busyNow) {
+        // Busy model turn: first Ctrl+C interrupts turn, second within 3s exits process cleanly.
+        if (now - lastCtrlCTime < 3000) {
+          requestQuitFromCtrlC();
+          return;
+        }
+        lastCtrlCTime = now;
+        if (options.onInterrupt) options.onInterrupt();
+        writeLineTty('(Ctrl+C: interrupting current turn — press Ctrl+C again within 3s to exit)', ansi.yellow);
+        return;
       }
+      // Idle at prompt (standard REPL/shell expectation — no need to type /quit): single Ctrl+C exits cleanly.
+      requestQuitFromCtrlC();
       return;
     }
     if (key.ctrl && key.name === 'v') { handleCtrlV(); return; }
@@ -481,6 +492,16 @@ function createTui(options = {}) {
     if (editorOnScreen) eraseEditor();
     output.write(text + '\n');
     scheduleEditorRedraw();
+  }
+
+  function requestQuitFromCtrlC() {
+    // Restore terminal synchronously first so Ctrl+C NEVER leaves raw mode / bracketed paste stuck:
+    closeInternal();
+    if (options.onQuit) {
+      Promise.resolve(options.onQuit()).catch(e => {
+        try { output.write('(quit cleanup error: ' + String(e && e.message || e) + ')\n'); } catch (_) {}
+      });
+    }
   }
 
   function closeInternal() {

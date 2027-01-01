@@ -32,6 +32,7 @@ const BANNER_HELP = [
   '  /stop              abort current model turn (AbortController)',
   '  /clear             clear conversation history (brain tools/notes stay intact)',
   '  /quit  or  /exit   close TUI, MCP server and peers and exit cleanly',
+  '  Ctrl+C (when idle) same clean exit — no /quit needed (while model busy: first Ctrl+C interrupts turn, second within 3s exits)',
   '',
   'External agents (no CDP/MCP needed): join local room with bin/say <seat> "text" and bin/next <seat> (or @agent in text for local agent);',
   'real main-realm JS REPL tail backdoor via bin/repl-tail "<js>" or appending one JS line to backdoor-repl.in.log.',
@@ -333,9 +334,13 @@ async function createApp(options = {}) {
       prompt: options.prompt || 'you> ',
       imagesDir: options.imagesDir || require('node:path').join(stateDir, 'images'),
       clipboardReader: options.clipboardReader,
+      isBusy: () => agent.busy,
       onInterrupt: () => {
-        if (agent.busy) { agent.stop(); if (tui) tui.info('Interrupt sent to current model turn (Ctrl+C).'); }
-        else if (tui) tui.info('Type /quit to exit (Ctrl+C clears a non-empty draft).');
+        if (agent.busy) agent.stop();
+      },
+      onQuit: async () => {
+        await closeAll();
+        if (options.exitOnQuit !== false) process.exit(0);
       },
       onLine: async (line, images = []) => {
         const text = String(line || '').trim();
@@ -512,7 +517,20 @@ async function createApp(options = {}) {
 }
 
 async function startApp(options = {}) {
-  return createApp(Object.assign({ exitOnQuit: true }, options));
+  const app = await createApp(Object.assign({ exitOnQuit: true }, options));
+  // Graceful POSIX signal shutdown (external SIGINT/SIGTERM — not byte 0x03 which TTY editor handles):
+  // closes TUI raw mode, bracketed paste, tail watchers, peers and MCP server before exiting 0.
+  let stopping = false;
+  const onSignal = async () => {
+    if (stopping) process.exit(1);
+    stopping = true;
+    const safety = setTimeout(() => process.exit(0), 5000);
+    if (safety.unref) safety.unref();
+    try { await app.close(); } finally { clearTimeout(safety); process.exit(0); }
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  return app;
 }
 
 module.exports = { createApp, startApp };

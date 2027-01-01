@@ -176,5 +176,9 @@ test('TTY editor supports Ctrl+J/Alt+Enter newlines, bracketed paste as one draf
   const prunedPlaceholders = JSON.stringify(modelCalls[modelCalls.length - 1]).includes('earlier image omitted');
   assert.equal(prunedPlaceholders, true, 'older image blocks replaced by text placeholder');
 
+  // 8. Clipboard empty/error path prints hint above draft without throwing (covers writeLineTty clipboard branch):
+  input.write('\x16');
+  await waitFor(() => out.text().includes('empty mock'), 3000, 'clipboard error hint line rendered via writeLineTty');
+
   void out;
 });
