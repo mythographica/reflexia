@@ -359,6 +359,46 @@ function createBrain(options = {}) {
     stats() {
       return { toolsCount: handlers.size, totalToolVersions: liveToolInstances.length, notesCount: noteInstances.length, promptFacetsCount: Object.keys(promptFacets).length };
     },
+
+    // Read-only snapshot for Mnemographica .tactica export: field/method NAMES and instance IDs only —
+    // never field values (note text) or handler source code (privacy-by-design exporter contract).
+    graphSnapshot() {
+      const types = [];
+      const instances = [];
+      const fieldsOf = (inst) => {
+        try {
+          return Object.keys(inst).map(k => ({ name: k, type: typeof inst[k] === 'function' ? 'method' : 'field', optional: false }));
+        } catch (_) { return []; }
+      };
+      const walk = (subMap, parentPath) => {
+        if (!(subMap instanceof Map)) return;
+        for (const [rawName, Ctor] of subMap.entries()) {
+          const name = String(rawName);
+          const fullPath = parentPath ? parentPath + '.' + name : name;
+          let fields = [];
+          if (name === 'SelfBrain' && !parentPath) {
+            fields = fieldsOf(rootInst);
+            instances.push({ id: String(rootInst.name || 'self'), fullPath, shortName: name, code: 'new ' + name + '()  // ' + String(rootInst.name || 'self') });
+          } else if (name === 'Tool' && !parentPath) {
+            const active = Array.from(handlers.values());
+            if (active.length) fields = fieldsOf(active[0].inst);
+            for (const [tn, entry] of handlers.entries()) {
+              const tag = tn + ' v' + entry.inst.version;
+              instances.push({ id: tag, fullPath, shortName: name, code: 'new ' + name + '()  // ' + tag });
+            }
+          } else if (name === 'Note' && !parentPath) {
+            if (noteInstances.length) fields = fieldsOf(noteInstances[0]);
+            for (const n of noteInstances) {
+              instances.push({ id: String(n.id), fullPath, shortName: name, code: 'new ' + name + '()  // ' + String(n.id) });
+            }
+          }
+          types.push({ name, fullPath, parent: parentPath || null, fields });
+          if (Ctor && Ctor.subtypes instanceof Map && Ctor.subtypes.size) walk(Ctor.subtypes, fullPath);
+        }
+      };
+      walk(col.subtypes, '');
+      return { types, instances };
+    },
   };
 
   // Restore persisted state (replay notes and active tools with tests not re-run on replay — they were tested at promotion):

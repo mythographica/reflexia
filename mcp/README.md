@@ -88,6 +88,7 @@ MCP for Kimi: http://127.0.0.1:18777/mcp · CDP inspector: --inspect flag (defau
 | `CHAT3_TOKEN` or `CHAT3_TOKEN_FILE` | unset | Token for `chat_3` (`X-Room-Token` header; never printed) |
 | `PEER_CHAT_SEAT` | `viktor` | Seat name used when you send messages to peers from TUI/tools |
 | `MNEMONICA_PATH` | auto | Explicit path to `mnemonica` module if not resolvable normally |
+| `MNEMOGRAPHICA_PATH` | sibling checkout `<parent-of-repo>/mnemographica` | Path to a **built** `mnemographica` checkout (needs `out/` and `media/webview.js`/`webview.css`) for the embedded `/3d/` 3D graph |
 
 ---
 
@@ -187,6 +188,24 @@ Also implements `initialize` (echoes `protocolVersion`), `ping`, `notifications/
 
 ---
 
+## Embedded Mnemographica 3D graph (`/3d/`)
+
+Mnemographica's real Three.js 3D webview is **embedded directly into the same process and the same HTTP port as MCP** — no separate monitor server, no CDP bridge, and **no restart of the agent when new tools or subtypes appear**.
+
+- **URL:** `http://127.0.0.1:<MCP_PORT>/3d/` (default `http://127.0.0.1:18777/3d/`; `GET /3d` redirects to `/3d/`). Printed in the TUI startup banner.
+- **TUI commands:** `/3d` prints the URL and live graph stats (`nodes` / `links` after refreshing); `/3d open` also opens it in your default browser via `xdg-open` (only on explicit command — never auto-opens a window). Over CDP: `reflexia.brain3d.meta()` and `reflexia.brain3d.recentLogs()`. MCP `brain_status` also returns `brain3d: { url, available, meta }`.
+- **Live updates without restart:** a background timer rebuilds every 10s, the browser refetches `graph.json` every 10s, and the webview's **`⟳ Refresh`** button (or `GET /3d/refresh-now`) queues a fresh rebuild **immediately from the live in-memory brain** (`brain.graphSnapshot()` → lethe 1.2 `.tactica/` files in `<AGENT_STATE_DIR>/brain-tactica/.tactica/` → Mnemographica's compiled `loadModels` + `reloadProjectRegistry` + `loadGraphDataFor` → in-memory `graph.json`). Refreshes are serialized on a queue so an explicit refresh after a mutation never returns an older in-flight snapshot.
+- **What the graph shows:**
+  - **Spheres (`nodes`):** real Mnemonica types in the brain's `TypesCollection` (`SelfBrain`, `Tool`, `Note` plus any new types/subtypes added at runtime via `col.define` or `Type.define` — walked recursively through constructor `.subtypes` Maps).
+  - **Inheritance arrows (`links`) & generation rings:** real type parent links (e.g. a `Tool.SpecialTool` subtype appears on the `Gen 1` ring with an inheritance arrow to `Tool`).
+  - **Flow / invocation layer (`execflow`):** `flow.json` edges for real construction/composition paths (`SelfBrain → Tool` promotion, `SelfBrain → Note` recording, `Tool → Tool` composition and `Tool → Note` writing via handler `ctx.brain`), including per-instance `code` labels like `new Tool()  // myTool v1` (bounded fan-out for legibility) and construction-census flags on types from `usages.json`.
+  - Includes `webview.css` from Mnemographica plus the committed `host-shim.css` (`--vscode-*` Dark+ CSS variables) and vendored `three.min.js` / `d3.min.js` from `experiments/mnemographica-monitor/bundle-src/web-static/`, so panels and buttons render styled in a plain browser (no VS Code needed).
+- **Mnemographica runtime resolution** (`findMnemographicaRoot`): checks `options.mnemographicaPath`, then `MNEMOGRAPHICA_PATH` env, then a **sibling checkout** `<parent-of-repo>/mnemographica` (`path.resolve(__dirname, '..', '..', '..', 'mnemographica')`) — must contain compiled `out/` and `media/webview.js` + `media/webview.css`. If not found, everything else (TUI, MCP, brain) runs normally and `/3d/meta.json` reports `ok: false` with a clear `lastError` explaining to set `MNEMOGRAPHICA_PATH`.
+- **Zero TUI stdout pollution:** Mnemographica's `LoggerService` writes ~30 info/warn lines per load to `console.log` when no VS Code output channel is initialized — which would flood a stdio TUI every refresh. Before `loadModels`, `mnemographica-embed.js` attaches an in-memory `outputChannel` sink (last 100 lines kept in a ring buffer `recentLogs()`), so Mnemographica never writes onto your chat terminal and never writes log files to disk.
+- **Read-only HTTP surface and privacy:** `/3d/*` serves **only** whitelisted `GET`/`HEAD` static assets and `graph.json` / `meta.json` / `refresh-now` (`405` on other methods, `404` on unknown paths), with strict CSP (`script-src 'self'`), `X-Frame-Options: SAMEORIGIN` and `nosniff` on loopback. Exported `.tactica` JSON contains **only type names, lineage `fullPath`s, field/method *names* and instance IDs** — never note text, handler source strings, env values or API keys (asserted by tests).
+
+---
+
 ## Trust boundary (read before pointing at untrusted endpoints)
 
 This runtime intentionally mirrors `strata-loop` privilege, **not** k185's container worker sandbox:
@@ -205,12 +224,15 @@ cd mcp
 npm test
 ```
 
-Verified on Node `v22.23.2`: **7 tests, 7 pass, 0 fail** (`node --test`, finishes in **<1s** total wall time, clean exit — all servers closed on ephemeral ports, no lingering timers). Coverage of the suites:
+Verified on Node `v22.23.2`: **8 tests, 8 pass, 0 fail, 0 skipped** when a built sibling `mnemographica` checkout is present (`node --test`, finishes in **<1s** total wall time, clean exit — all servers closed on ephemeral ports, no lingering timers, no Mnemographica stdout spam). If `mnemographica` build or vendor static files are absent, the 3D test **skips cleanly** (`7 pass, 1 skipped`) instead of failing. Coverage of the suites:
 
 1. `test/brain.test.js` — promotion with passing `testSource`, pre-run schema rejection, failing `testSource` rejection preserving live version, version upgrade with usage preservation, `Note`/`Tool` dynamic methods on live and fresh hook-created instances, denied method names, prompt evolve/revert, restart replay persistence, `removeTool`, reserved names and change callbacks.
 2. `test/e2e-loop.test.js` — end-to-end agent turn against a loopback fake SSE model: `define_tool` (streamed in split argument chunks) → model sees `doubleIt` on step 2 → calls it → answers `'42 is the answer.'`; same runtime serves `dyn_doubleIt` via MCP and `repl`; `run_js` circular result serialization; model HTTP 500 error and non-stream JSON response paths.
 3. `test/mcp-http.test.js` — `/health`, `initialize` protocol/version/session header, `202` notification, `tools/list`, `memory_note`/`memory_search`/`repl_eval` over HTTP MCP, live SSE stream receiving `notifications/tools/list_changed` after `brain_define_tool`, `dyn_tripleIt` execution and reserved-name rejection via MCP.
 4. `test/tui-and-peers.test.js` — piped stdio TUI `!` REPL, `@strata` send to log file, `/seat strata` plain routing, incoming log polling into TUI, `/quit` clean shutdown, `parseChat3Blocks` parser.
-5. `test/main-sh-spawn.test.js` — real child spawn of `node --inspect=0 ./main.sh`: TUI banner + live HTTP `/health` probe + `/quit` clean exit code `0`.
+5. `test/main-sh-spawn.test.js` — real child spawn of `node --inspect=0 ./main.sh`: TUI banner + live HTTP `/health` probe + `/quit` clean exit code `0`. (Also covers env `MODEL_API_KEY` resolution regression inside `e2e-loop` and `brain-3d` startup co-existence.)
+6. `test/brain-3d.test.js` — embedded Mnemographica `/3d` → `/3d/` redirect, HTML with relative asset paths + CSP headers, real `webview.js`/`webview.css`/`host-shim.css`/`three.min.js`/`d3.min.js` serving (200), 405/404 behavior, real `loadModels` + `reloadProjectRegistry` + `loadGraphDataFor` build over live brain: new tool without restart, runtime-defined subtype `Tool.SpecialTool` adds 4th node and inheritance `link` on `Gen 1` layer, flow `execflow` edges, privacy assertions (note text and handler source absent from `graph.json` and `usages.json`), MCP `initialize` still working on same port and `brain_status.brain3d` URL. Auto-skips cleanly if `mnemographica` build or vendor static files are absent.
+
+**Additional manual visual verification performed on 2027-01-01 (not part of `npm test`):** loaded `/3d/` in **headless Chromium** (offscreen, no desktop window) with SwiftShader WebGL: `<canvas>` rendered, **0 console/page errors**, status `"4 types | 1 relationships (3D)"`, `Gen 1` ring and `SpecialTool` → `Tool` inheritance arrow visible in screenshot and panels/buttons styled via `host-shim.css`.
 
 Known verified limits (honest): offline suites test the full loop with a scripted loopback model — they are **not** a live Moonshot/model quality benchmark. Live model compatibility depends on your endpoint's OpenAI tool-calling SSE format (`delta.tool_calls` with `index` and `function.arguments` fragments, or plain non-stream JSON choices).

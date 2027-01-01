@@ -6,6 +6,7 @@ const { createAgentLoop, BUILTIN_SPECS } = require('./agent');
 const { createMcpHttpServer } = require('./mcp-http');
 const { createTui } = require('./tui');
 const { evalInMainRealm } = require('./repl');
+const { createBrain3D } = require('./mnemographica-embed');
 
 const BANNER_HELP = [
   'Commands:',
@@ -13,6 +14,7 @@ const BANNER_HELP = [
   '  /types             show live Mnemonica brain stats, self-authored tools and methods',
   '  /tools             list self-authored tools (version, uses, activation, origin reason)',
   '  /mcp               show MCP endpoint URL and tool count (tools load dynamically via tools/list_changed)',
+  '  /3d  or  /3d open  show (or open in browser) embedded Mnemographica 3D graph URL of this live brain',
   '  /stats             status of agent, brain, model endpoint, peers',
   '  /seat <self|k185|strata>  set where plain typed messages go (default: self = local agent model)',
   '  @k185 <text>       send directly to k185 on chat_3 (bypasses local model)',
@@ -185,12 +187,19 @@ async function createApp(options = {}) {
           ok: true, brain: brain.stats(), peers: peers.status(),
           model: { url: modelClient.url, model: modelClient.model },
           mcp: mcpServer ? { url: mcpServer.url, sseClients: mcpServer.sseClientCount } : null,
+          brain3d: mcpServer ? { url: mcpServer.url.replace(/\/mcp$/, '/3d/'), available: brain3d.isAvailable(), meta: brain3d.meta() } : null,
         };
       default:
         if (brain.hasMcpDynamic(name)) return brain.executeTool(String(name).slice(4), args);
         return { ok: false, error: 'Unknown MCP tool: ' + name };
     }
   }
+
+  const brain3d = createBrain3D({
+    brain, stateDir,
+    mnemographicaPath: options.mnemographicaPath || options.mnemographicaDir,
+    refreshIntervalMs: options.brain3dRefreshIntervalMs,
+  });
 
   mcpServer = options.mcpServer || createMcpHttpServer({
     port: options.mcpPort !== undefined ? options.mcpPort : undefined,
@@ -199,10 +208,12 @@ async function createApp(options = {}) {
     toolsProvider: mcpToolsList,
     callTool: mcpCallTool,
     healthProvider: () => ({ brain: brain.stats(), modelConfigured: hasModelApiKey(modelOpts), peers: peers.status() }),
+    extraHttpHandler: (req, res, pathname) => brain3d.handleHttp(req, res, pathname),
   });
   await mcpServer.start();
 
   async function closeAll() {
+    brain3d.close();
     if (tui) tui.close();
     peers.close();
     await mcpServer.close();
@@ -240,6 +251,21 @@ async function createApp(options = {}) {
           }
           if (cmd === 'mcp') {
             tui.info('MCP endpoint: ' + mcpServer.url + ' (SSE clients connected: ' + mcpServer.sseClientCount + ', tools exposed: ' + mcpToolsList().length + ')');
+            return;
+          }
+          if (cmd === '3d') {
+            const u = mcpServer.url.replace(/\/mcp$/, '/3d/');
+            if (parts[1] === 'open') {
+              try {
+                const { spawn } = require('node:child_process');
+                const opener = spawn('xdg-open', [u], { detached: true, stdio: 'ignore' });
+                opener.on('error', (e) => tui.error('xdg-open failed: ' + e.message + ' — open manually: ' + u));
+                opener.unref();
+              } catch (e) { tui.error('Could not open browser automatically — open manually: ' + u); }
+            }
+            const m = await brain3d.refresh();
+            if (m.ok) tui.info('Mnemographica 3D (live brain, auto-refreshing): ' + u + ' · nodes=' + m.nodes + ' links=' + m.links);
+            else tui.info('Mnemographica 3D URL: ' + u + ' (status: ' + (m.lastError || 'warming up') + ')');
             return;
           }
           if (cmd === 'stats') {
@@ -310,11 +336,12 @@ async function createApp(options = {}) {
     tui.info('Reflexia stdio brain + TUI started (pure Node main loop).');
     tui.info('Model: ' + modelClient.model + ' @ ' + modelClient.url + ' (key set: ' + hasModelApiKey(modelOpts) + ')');
     tui.info('MCP for Kimi: ' + mcpServer.url + ' · CDP inspector: --inspect flag (default ws://127.0.0.1:9229) · Brain: ' + JSON.stringify(brain.stats()));
+    tui.info('Mnemographica 3D graph: ' + mcpServer.url.replace(/\/mcp$/, '/3d/') + (brain3d.isAvailable() ? ' (type /3d open to open browser)' : ' (unavailable: set MNEMOGRAPHICA_PATH)'));
     tui.info('Type /help for commands, @k185/@strata to message peers, !code for live JS REPL.');
   }
 
   const appApi = {
-    brain, agent, peers, modelClient, mcpServer,
+    brain, agent, peers, modelClient, mcpServer, brain3d,
     events,
     get tui() { return tui; },
     repl: doRepl,

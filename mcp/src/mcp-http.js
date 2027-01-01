@@ -127,6 +127,20 @@ function createMcpHttpServer(options) {
         return;
       }
 
+      // Embedded read-only extra routes (e.g. Mnemographica /3d/) take precedence over SSE GET handling:
+      if (typeof options.extraHttpHandler === 'function') {
+        try {
+          const handled = await options.extraHttpHandler(req, res, u.pathname);
+          if (handled) return;
+        } catch (e) {
+          if (!res.writableEnded) {
+            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: String(e && e.message || e).slice(0, 300) }));
+          }
+          return;
+        }
+      }
+
       if (!authorized(req)) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'unauthorized' }));
