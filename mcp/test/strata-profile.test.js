@@ -103,7 +103,8 @@ test('strata profile on mcp runtime runs fenced-js blocks via stream:false local
 
   const logAfterTurn1 = fs.readFileSync(roomLog, 'utf8');
   assert.equal(countSubstr(logAfterTurn1, 'Migration bridge verified.'), 1, 'final reply written to room log exactly once (no double post)');
-  assert.equal(countSubstr(logAfterTurn1, 'Working in JS now.'), 1, 'intermediate prose written to room log once');
+  assert.equal(countSubstr(logAfterTurn1, 'Working in JS now.'), 0, 'intermediate working prose stays out of room chat log (tooling pane only)');
+  assert.ok(app.events.some(e => e.kind === 'strata-working' && e.text.includes('Working in JS now.')), 'intermediate working prose routed to tooling/reflection stream');
 
   // 3. External viktor> line appended to her existing room file by ANOTHER process triggers local room routing and replies once:
   fs.appendFileSync(roomLog, '2027-01-01 22:30:00 viktor> hello strata from outside\n', 'utf8');

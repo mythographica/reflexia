@@ -42,13 +42,20 @@ function createFakeTtyScreen() {
           if (!m) break;
           const params = m[1];
           const cmd = m[2];
-          if (cmd === 'G') { curCol = Math.max(0, (parseInt(params.split(';')[0], 10) || 1) - 1); }
+          if (cmd === 'H') {
+            const parts = params.split(';');
+            curLine = Math.max(0, (parseInt(parts[0], 10) || 1) - 1);
+            curCol = Math.max(0, (parseInt(parts[1], 10) || 1) - 1);
+            ensureLine(curLine);
+          }
+          else if (cmd === 'G') { curCol = Math.max(0, (parseInt(params.split(';')[0], 10) || 1) - 1); }
           else if (cmd === 'A') { curLine = Math.max(0, curLine - (parseInt(params, 10) || 1)); }
           else if (cmd === 'B') { curLine += (parseInt(params, 10) || 1); ensureLine(curLine); }
           else if (cmd === 'J') {
             const mode = parseInt(params || '0', 10) || 0;
             ensureLine(curLine);
-            if (mode === 0) { lines[curLine] = lines[curLine].slice(0, curCol); lines.length = curLine + 1; }
+            if (mode === 2) { lines.length = 0; lines.push(''); curLine = 0; curCol = 0; }
+            else if (mode === 0) { lines[curLine] = lines[curLine].slice(0, curCol); lines.length = curLine + 1; }
           }
           else if (cmd === 'K') {
             const dir = parseInt(params || '0', 10) || 0;

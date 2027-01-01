@@ -6,16 +6,32 @@ const path = require('node:path');
 const { makeAnsi } = require('./ansi');
 const { readClipboard, loadImageFile, IMAGE_EXT_BY_MIME } = require('./clipboard');
 
+const INSPECTOR_BANNER_RES = [
+  /^Debugger listening on ws:\/\//,
+  /^Debugger attached\.$/,
+  /^Debugger ending on ws:\/\//,
+  /^For help, see:?\s+https:\/\/nodejs\.org\/.*debugging/,
+  /^Starting inspector on /,
+];
+
+function hmsNow(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
 /**
  * Pure Node stdio TUI — two paths:
  * - Non-TTY (piped input / scripts / tests): plain line-by-line readline, one message per line.
- * - Interactive TTY (raw-mode custom keypress editor):
+ * - Interactive TTY (raw-mode custom keypress editor + split viewport):
+ *   - Layout: top ~1/3 = tooling / system / reflections pane; bottom ~2/3 = chat pane; input editor pinned at bottom.
+ *     Viewports repaint with absolute row addressing (CSI row;1H + EL 2K) and never scroll over each other or the editor.
+ *   - Timestamps: dim HH:MM:SS shown before each chat/tool line (`/timestamps` or `/ts` toggles on/off).
+ *   - Cut/yank buffer (nano-like, INTERNAL — independent of system Ctrl+C/Ctrl+V clipboard):
+ *     Ctrl+W cuts word before cursor, Ctrl+K cuts current line, Ctrl+U pastes what was cut at cursor (repeatable).
  *   - Multi-line draft editing: Ctrl+J, Alt+Enter or Shift+Enter insert newline WITHOUT submitting; Enter submits once.
  *   - Bracketed paste (\x1b[200~ ... \x1b[201~): pasted newlines NEVER submit separate turns — inserted into draft as lines.
  *   - Ctrl+V: reads OS clipboard via xclip / wl-paste — image clipboard becomes multimodal attachment `[Image #N]`
  *     placeholder inline (sent as image_url block on submit); text clipboard inserts as text. `/image <path>` also attaches.
- *   - Draft-safe async rendering: incoming tool logs / peer lines / streamed tokens erase and redraw the editor block below
- *     without ever deleting or mangling `lines` draft state. Streaming hides editor and restores it on endStream.
  */
 function createTui(options = {}) {
   const input = options.input || process.stdin;
@@ -27,7 +43,9 @@ function createTui(options = {}) {
   const imagesDir = options.imagesDir || path.join(os.tmpdir(), 'reflexia-mcp-images');
 
   let closed = false;
-  let streaming = false;
+  let timestamps = options.timestamps !== undefined
+    ? Boolean(options.timestamps)
+    : process.env.TUI_TIMESTAMPS !== '0';
   let rl = null;
   const attachmentsState = { images: [], seq: 0 };
 
@@ -59,6 +77,12 @@ function createTui(options = {}) {
     return {
       get isTty() { return false; },
       get closed() { return closed; },
+      get timestamps() { return timestamps; },
+      get cutBuffer() { return ''; },
+      toggleTimestamps(force) {
+        timestamps = typeof force === 'boolean' ? force : !timestamps;
+        return timestamps;
+      },
       writeLine: writePlain,
       writeRawLine: writePlain,
       info: writePlain, user: writePlain, model: writePlain, tool: writePlain,
@@ -77,6 +101,8 @@ function createTui(options = {}) {
       },
       get pendingImages() { return attachmentsState.images.slice(); },
       get draftLines() { return null; },
+      get chatLines() { return null; },
+      get toolLines() { return null; },
       close() {
         if (closed) return;
         closed = true;
@@ -85,13 +111,17 @@ function createTui(options = {}) {
     };
   }
 
-  // ---------------- Interactive raw-mode TTY editor ----------------
+  // ---------------- Interactive raw-mode TTY editor + split panes ----------------
+  // Bind the real output write once so process.stdout/stderr hooks never recurse into our own rendering:
+  const rawOutWrite = output.write.bind(output);
+
   let promptLabel = options.prompt || 'you> ';
   const contLabel = '... ';
   const wasRawMode = Boolean(input.isRawMode);
   let lines = [''];
   let curRow = 0;
   let curCol = 0; // code-point column index in lines[curRow]
+  let cutBuffer = ''; // INTERNAL cut/yank buffer — separate from OS clipboard
   let history = [];
   let historyIdx = -1;
   let savedDraft = null;
@@ -101,9 +131,13 @@ function createTui(options = {}) {
   let pasteChunks = [];
   let ctrlVBusy = false;
   let lastCtrlCTime = 0;
-  let editorOnScreen = false;
-  let editorCurPhysRow = 0;
   let redrawHandle = null;
+  let resizeListener = null;
+
+  const toolEntries = []; // { text, color, ts } — max 400
+  const chatEntries = []; // { text, color, ts } — max 400
+  let streamEntry = null; // active inline stream { text, color, ts } or null
+  let inspectorHidden = 0;
 
   function charsOf(s) { return Array.from(s || ''); }
   function charsLen(s) { return charsOf(s).length; }
@@ -117,83 +151,203 @@ function createTui(options = {}) {
     return w;
   }
   function termWidth() { return Math.max(20, Number(output.columns) || 80); }
+  function wrapWidth() { return Math.max(10, termWidth() - 1); } // never touch last col -> zero pending-wrap ambiguity
   function linePrefix(i) { return i === 0 ? promptLabel : contLabel; }
 
-  function computeLayout() {
-    const W = termWidth();
-    let rowsBefore = 0;
-    let blockRows = 0;
-    let targetRow = 0;
-    let targetCol = 0;
+  function colorFnByName(name) {
+    return ansi[name] || ((s) => s);
+  }
+
+  function clipToWidth(text, width) {
+    let out = '', w = 0;
+    for (const ch of String(text || '')) {
+      const cw = charW(ch);
+      if (w + cw > width) break;
+      out += ch;
+      w += cw;
+    }
+    return out;
+  }
+
+  // Build physical editor chunks (plain text + how many leading code points belong to prompt label):
+  function buildEditorChunks(wrapW) {
+    const chunks = [];
+    let targetIdx = 0, targetCol = 0;
     for (let i = 0; i < lines.length; i++) {
-      const fullW = strWidth(linePrefix(i) + lines[i]);
-      const physRows = Math.max(1, Math.ceil(fullW / W));
-      if (i < curRow) rowsBefore += physRows;
-      if (i === curRow) {
-        const beforeCur = strWidth(linePrefix(i) + charsOf(lines[i]).slice(0, curCol).join(''));
-        const subRow = Math.min(physRows - 1, Math.floor(beforeCur / W));
-        targetRow = rowsBefore + subRow;
-        targetCol = beforeCur % W;
-        if (targetCol === 0 && beforeCur > 0) targetCol = W - 1; // avoid pending-wrap ambiguity
+      const pfxChars = charsOf(linePrefix(i));
+      const bodyChars = charsOf(lines[i]);
+      const all = pfxChars.concat(bodyChars).map((ch, idx) => ({ ch, pfx: idx < pfxChars.length }));
+      const curAbsIdx = pfxChars.length + curCol;
+      const lineStartChunk = chunks.length;
+      let cur = [];
+      let curW = 0;
+      const flushChunk = () => {
+        chunks.push({
+          text: cur.map(x => x.ch).join(''),
+          pfxCount: cur.filter(x => x.pfx).length,
+          isFirst: i === 0 && cur.length > 0 && cur[0].pfx,
+          _count: cur.length,
+        });
+      };
+      for (const item of all) {
+        const w = charW(item.ch);
+        if (cur.length > 0 && curW + w > wrapW) { flushChunk(); cur = []; curW = 0; }
+        cur.push(item);
+        curW += w;
       }
-      blockRows += physRows;
+      flushChunk();
+
+      const lineChunkCount = chunks.length - lineStartChunk;
+      let off = 0;
+      for (let k = 0; k < lineChunkCount; k++) {
+        const ci = lineStartChunk + k;
+        const len = chunks[ci]._count;
+        if ((curAbsIdx >= off && curAbsIdx < off + len) || (k === lineChunkCount - 1 && curAbsIdx === off + len)) {
+          targetIdx = ci;
+          targetCol = strWidth(charsOf(chunks[ci].text).slice(0, curAbsIdx - off).join(''));
+        }
+        off += len;
+        delete chunks[ci]._count;
+      }
     }
-    const lastW = strWidth(linePrefix(lines.length - 1) + lines[lines.length - 1]);
-    const endPhysRow = blockRows - 1;
-    let endCol = lastW % W;
-    if (endCol === 0 && lastW > 0) endCol = W - 1;
-    return { targetRow, targetCol, endPhysRow, endCol };
+    return { chunks, targetIdx, targetCol };
   }
 
-  function eraseEditor() {
-    if (!editorOnScreen) return;
-    try {
-      if (editorCurPhysRow > 0) readline.moveCursor(output, 0, -editorCurPhysRow);
-      readline.cursorTo(output, 0);
-      output.write('\x1b[0J'); // clearScreenDown (top of editor block to bottom of terminal)
-    } catch (_) {}
-    editorOnScreen = false;
-    editorCurPhysRow = 0;
+  function computeGeom() {
+    const W = termWidth();
+    const wrapW = wrapWidth();
+    const H = Math.max(14, Number(output.rows) || 40);
+    const ed = buildEditorChunks(wrapW);
+    const maxEditorRows = Math.max(2, Math.min(10, Math.floor(H / 4)));
+    const editorRows = Math.min(ed.chunks.length, maxEditorRows);
+    let winStart = ed.chunks.length - editorRows;
+    if (ed.targetIdx < winStart) winStart = ed.targetIdx;
+    if (ed.targetIdx >= winStart + editorRows) winStart = ed.targetIdx - editorRows + 1;
+    winStart = Math.max(0, Math.min(winStart, Math.max(0, ed.chunks.length - editorRows)));
+
+    const editorTopRow = H - editorRows + 1; // editor occupies editorTopRow..H
+    // Tool header row 1; tool body; chat header row; chat body; then editor:
+    const availTotal = editorTopRow - 2; // rows from row 2 up to row above editorTopRow (includes 1 chat header row)
+    const toolRows = Math.max(1, Math.floor((availTotal - 1) / 3));
+    const chatRows = Math.max(1, (availTotal - 1) - toolRows);
+    const toolTop = 2;
+    const toolBottom = toolTop + toolRows - 1;
+    const chatHeaderRow = toolBottom + 1;
+    const chatTop = chatHeaderRow + 1;
+    const chatBottom = chatTop + chatRows - 1; // === editorTopRow - 1
+    return { W, wrapW, H, editorTopRow, toolTop, toolBottom, chatHeaderRow, chatTop, chatBottom, toolRows, chatRows, winStart, editorRows };
   }
 
-  function drawEditor() {
-    if (closed || streaming || inPaste) return;
-    if (editorOnScreen) eraseEditor();
-    const layout = computeLayout();
-    const rendered = lines.map((l, i) => {
-      const pfx = i === 0 ? ansi.cyan(promptLabel) : ansi.dim(contLabel);
-      return pfx + l;
-    }).join('\n');
-    output.write(rendered);
-    const dy = layout.targetRow - layout.endPhysRow;
-    const dx = layout.targetCol - layout.endCol;
-    if (dy !== 0 || dx !== 0) {
-      try { readline.moveCursor(output, dx, dy); } catch (_) {}
+  function paintRawRow(row, content) {
+    rawOutWrite('\x1b[' + row + ';1H\x1b[2K' + content);
+  }
+
+  function wrapPlainText(text, width) {
+    const out = [];
+    for (const seg of String(text || '').split('\n')) {
+      let cur = '', w = 0;
+      for (const ch of seg) {
+        const cw = charW(ch);
+        if (cur && w + cw > width) { out.push(cur); cur = ''; w = 0; }
+        cur += ch;
+        w += cw;
+      }
+      out.push(cur);
     }
-    editorOnScreen = true;
-    editorCurPhysRow = layout.targetRow;
+    return out;
   }
 
-  function scheduleEditorRedraw() {
-    if (redrawHandle !== null || closed) return;
-    redrawHandle = setImmediate(() => {
-      redrawHandle = null;
-      drawEditor();
-    });
+  function entryPhysicalLines(entry, wrapW) {
+    const tsPrefix = timestamps ? entry.ts + ' ' : '';
+    const indent = tsPrefix ? ' '.repeat(tsPrefix.length) : '';
+    const parts = String(entry.text).split('\n');
+    const merged = parts.length ? tsPrefix + parts[0] : tsPrefix;
+    const full = merged + (parts.length > 1 ? '\n' + parts.slice(1).map(p => indent + p).join('\n') : '');
+    return wrapPlainText(full, wrapW).map(line => ({ text: line, color: entry.color }));
+  }
+
+  function paintEntriesPane(entries, top, rowsCount, wrapW) {
+    const flat = [];
+    for (const e of entries) {
+      const ls = entryPhysicalLines(e, wrapW);
+      for (const l of ls) flat.push(l);
+    }
+    const visible = flat.length > rowsCount ? flat.slice(flat.length - rowsCount) : flat;
+    for (let i = 0; i < rowsCount; i++) {
+      const item = visible[i];
+      if (item) paintRawRow(top + i, colorFnByName(item.color)(item.text));
+      else paintRawRow(top + i, '');
+    }
+  }
+
+  function paintHeaders(g) {
+    const hiddenNote = inspectorHidden > 0 ? ' · cdp banners hidden: ' + inspectorHidden : '';
+    const toolHdr = clipToWidth('── tooling / reflections (1/3)' + hiddenNote + ' ── /ts time · Ctrl+W/K/U cut-paste', g.wrapW);
+    const chatHdr = clipToWidth('── chat (2/3) ──', g.wrapW);
+    paintRawRow(1, ansi.dim(toolHdr));
+    paintRawRow(g.chatHeaderRow, ansi.dim(chatHdr));
+  }
+
+  function paintChat(g) {
+    const entries = streamEntry ? chatEntries.concat([streamEntry]) : chatEntries;
+    paintEntriesPane(entries, g.chatTop, g.chatBottom - g.chatTop + 1, g.wrapW);
+  }
+
+  function paintTool(g) {
+    paintEntriesPane(toolEntries, g.toolTop, g.toolBottom - g.toolTop + 1, g.wrapW);
+  }
+
+  function drawEditorInGeom(g) {
+    const ed = buildEditorChunks(g.wrapW);
+    const slice = ed.chunks.slice(g.winStart, g.winStart + g.editorRows);
+    for (let i = 0; i < g.editorRows; i++) {
+      const ch = slice[i];
+      if (!ch) { paintRawRow(g.editorTopRow + i, ''); continue; }
+      const codePts = charsOf(ch.text);
+      const pfx = ch.pfxCount > 0 ? codePts.slice(0, ch.pfxCount).join('') : '';
+      const rest = ch.pfxCount > 0 ? codePts.slice(ch.pfxCount).join('') : ch.text;
+      const styledPfx = ch.pfxCount > 0 ? (ch.isFirst ? ansi.cyan(pfx) : ansi.dim(pfx)) : '';
+      paintRawRow(g.editorTopRow + i, styledPfx + rest);
+    }
+    const relTarget = ed.targetIdx - g.winStart;
+    const row = g.editorTopRow + Math.max(0, Math.min(g.editorRows - 1, relTarget));
+    const col = Math.max(0, Math.min(g.wrapW, ed.targetCol)) + 1;
+    rawOutWrite('\x1b[' + row + ';' + col + 'H');
   }
 
   function redrawNow() {
-    if (closed || inPaste || streaming) return;
-    if (redrawHandle !== null) { clearImmediate(redrawHandle); redrawHandle = null; }
-    if (editorOnScreen) eraseEditor();
-    drawEditor();
+    if (closed || inPaste) return;
+    if (redrawHandle !== null) { clearTimeout(redrawHandle); redrawHandle = null; }
+    const g = computeGeom();
+    paintTool(g);
+    paintHeaders(g);
+    paintChat(g);
+    drawEditorInGeom(g);
   }
 
-  function breakStreamLine() {
-    if (streaming) {
-      output.write('\n');
-      streaming = false;
-    }
+  // Coalesce rapid streamed tokens into ~50fps screen paints (synchronous redrawNow used for discrete lines/keys):
+  function scheduleRedraw() {
+    if (closed || redrawHandle !== null) return;
+    redrawHandle = setTimeout(() => { redrawHandle = null; throttleRedraw(); }, 20);
+    if (redrawHandle.unref) redrawHandle.unref();
+  }
+  function throttleRedraw() {
+    if (closed || inPaste) return;
+    redrawNow();
+  }
+
+  function pushToolEntry(text, color = 'gray', tsOverride) {
+    if (closed) return;
+    toolEntries.push({ text: String(text), color, ts: tsOverride || hmsNow() });
+    if (toolEntries.length > 400) toolEntries.shift();
+    redrawNow();
+  }
+
+  function pushChatEntry(text, color = 'green', tsOverride) {
+    if (closed) return;
+    chatEntries.push({ text: String(text), color, ts: tsOverride || hmsNow() });
+    if (chatEntries.length > 400) chatEntries.shift();
+    redrawNow();
   }
 
   function insertTextAtCursor(text) {
@@ -221,6 +375,41 @@ function createTui(options = {}) {
 
   function insertNewline() {
     insertTextAtCursor('\n');
+    redrawNow();
+  }
+
+  // INTERNAL cut buffer operations (independent of system clipboard):
+  function cutWordBeforeCursor() {
+    const arr = charsOf(lines[curRow]);
+    if (curCol <= 0) return;
+    let start = curCol;
+    while (start > 0 && /\s/.test(arr[start - 1])) start -= 1;
+    while (start > 0 && !/\s/.test(arr[start - 1])) start -= 1;
+    const removed = arr.slice(start, curCol).join('');
+    if (removed) cutBuffer = removed;
+    lines[curRow] = arr.slice(0, start).concat(arr.slice(curCol)).join('');
+    curCol = start;
+    savedDraft = null;
+    redrawNow();
+  }
+
+  function cutCurrentLine() {
+    cutBuffer = lines[curRow] || '';
+    if (lines.length > 1) {
+      lines.splice(curRow, 1);
+      curRow = Math.min(curRow, lines.length - 1);
+    } else {
+      lines = [''];
+      curRow = 0;
+    }
+    curCol = 0;
+    savedDraft = null;
+    redrawNow();
+  }
+
+  function yankCutBuffer() {
+    if (!cutBuffer) return;
+    insertTextAtCursor(cutBuffer);
     redrawNow();
   }
 
@@ -253,6 +442,10 @@ function createTui(options = {}) {
     redrawNow();
   }
 
+  function writeToolLineTty(text, colorName = 'gray') {
+    pushToolEntry(text, colorName);
+  }
+
   function submitDraft() {
     const text = lines.join('\n');
     const attached = pendingImages.filter(im => text.includes(im.label));
@@ -263,22 +456,22 @@ function createTui(options = {}) {
     pendingImages = [];
     savedDraft = null;
 
-    // Persist submitted text in terminal scrollback (raw-mode editor owns echo):
-    eraseEditor();
+    // Submitted message goes into chat pane history (with timestamp + prompt label as 'who'):
     if (text.trim() || attached.length) {
-      const echo = shownLines.map((l, i) => (i === 0 ? ansi.cyan(promptLabel) : ansi.cyan(contLabel)) + l).join('\n');
-      output.write(echo + '\n');
+      const echo = shownLines.map((l, i) => (i === 0 ? promptLabel : contLabel) + l).join('\n');
+      chatEntries.push({ text: echo, color: 'cyan', ts: hmsNow() });
+      if (chatEntries.length > 400) chatEntries.shift();
       if (text.trim() && history[history.length - 1] !== text) {
         history.push(text);
         if (history.length > 200) history.shift();
       }
       historyIdx = history.length;
     }
-    drawEditor();
+    redrawNow();
 
     if (text.trim() || attached.length) {
       Promise.resolve(onLine(text, attached)).catch(e => {
-        writeLineTty('(handler error: ' + String(e && e.message || e) + ')', ansi.red);
+        writeToolLineTty('(handler error: ' + String(e && e.message || e) + ')', 'red');
       });
     }
   }
@@ -330,7 +523,7 @@ function createTui(options = {}) {
         redrawNow();
         return;
       } catch (e) {
-        writeLineTty('(image save failed: ' + e.message + ')', ansi.yellow);
+        writeToolLineTty('(image save failed: ' + e.message + ')', 'yellow');
         return;
       }
     }
@@ -339,7 +532,7 @@ function createTui(options = {}) {
       redrawNow();
       return;
     }
-    writeLineTty('(clipboard: ' + String((clip && clip.error) || 'empty') + ')', ansi.yellow);
+    writeToolLineTty('(clipboard: ' + String((clip && clip.error) || 'empty') + ')', 'yellow');
   }
 
   function onKeypress(str, key) {
@@ -370,7 +563,7 @@ function createTui(options = {}) {
         }
         lastCtrlCTime = now;
         if (options.onInterrupt) options.onInterrupt();
-        writeLineTty('(Ctrl+C: interrupting current turn — press Ctrl+C again within 3s to exit)', ansi.yellow);
+        writeToolLineTty('(Ctrl+C: interrupting current turn — press Ctrl+C again within 3s to exit)', 'yellow');
         return;
       }
       // Idle at prompt (standard REPL/shell expectation — no need to type /quit): single Ctrl+C exits cleanly.
@@ -378,7 +571,9 @@ function createTui(options = {}) {
       return;
     }
     if (key.ctrl && key.name === 'v') { handleCtrlV(); return; }
-    if (key.ctrl && key.name === 'u') { lines[curRow] = ''; curCol = 0; redrawNow(); return; }
+    if (key.ctrl && key.name === 'w') { cutWordBeforeCursor(); return; }
+    if (key.ctrl && key.name === 'k') { cutCurrentLine(); return; }
+    if (key.ctrl && key.name === 'u') { yankCutBuffer(); return; }
     if (key.ctrl && key.name === 'a') { curCol = 0; redrawNow(); return; }
     if (key.ctrl && key.name === 'e') { curCol = charsLen(lines[curRow]); redrawNow(); return; }
 
@@ -464,6 +659,74 @@ function createTui(options = {}) {
     if (options.onClose) options.onClose();
   }
 
+  // Capture stray process stdout/stderr (agent timer console.log, Node inspector banners) into tooling pane
+  // instead of letting them scribble over the split layout. Enabled by default only on real process stdio;
+  // tests can force-enable via options.captureProcessOutput: true with fake output streams.
+  const captureProc = options.captureProcessOutput !== undefined
+    ? Boolean(options.captureProcessOutput)
+    : (input === process.stdin && output === process.stdout);
+  const origStdoutWrite = process.stdout.write;
+  const origStderrWrite = process.stderr.write;
+  let errCarry = '';
+  let errFlushTimer = null;
+
+  function flushErrCarry() {
+    if (errFlushTimer) { clearTimeout(errFlushTimer); errFlushTimer = null; }
+    if (!errCarry) return;
+    const rest = errCarry;
+    errCarry = '';
+    for (const ln of rest.split('\n')) handleStderrLine(ln);
+  }
+
+  function handleStderrLine(line) {
+    const clean = String(line || '').replace(/\r$/, '');
+    if (!clean.trim()) return false;
+    if (INSPECTOR_BANNER_RES.some(re => re.test(clean))) {
+      // Suppress noisy 'Debugger attached.' banners — count them in tooling header instead:
+      inspectorHidden += 1;
+      return false;
+    }
+    toolEntries.push({ text: clean, color: 'yellow', ts: hmsNow() });
+    if (toolEntries.length > 400) toolEntries.shift();
+    return true;
+  }
+
+  const hookedStdoutWrite = function hookedStdoutWrite(chunk, enc, cb) {
+    if (closed) return origStdoutWrite.call(process.stdout, chunk, enc, cb);
+    const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    const linesOut = text.split(/\r?\n/).filter(l => l.length);
+    if (linesOut.length) {
+      for (const l of linesOut) {
+        toolEntries.push({ text: l, color: 'gray', ts: hmsNow() });
+      }
+      if (toolEntries.length > 400) toolEntries.splice(0, toolEntries.length - 400);
+      scheduleRedraw();
+    }
+    if (typeof enc === 'function') { try { enc(); } catch (_) {} }
+    else if (typeof cb === 'function') { try { cb(); } catch (_) {} }
+    return true;
+  };
+
+  const hookedStderrWrite = function hookedStderrWrite(chunk, enc, cb) {
+    if (closed) return origStderrWrite.call(process.stderr, chunk, enc, cb);
+    errCarry += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    let idx;
+    let pushedAny = false;
+    while ((idx = errCarry.indexOf('\n')) !== -1) {
+      const ln = errCarry.slice(0, idx);
+      errCarry = errCarry.slice(idx + 1);
+      if (handleStderrLine(ln)) pushedAny = true;
+    }
+    if (pushedAny) scheduleRedraw(); // coalesce repaint only for non-banner stderr lines
+    if (errCarry && !errFlushTimer) {
+      errFlushTimer = setTimeout(flushErrCarry, 150);
+      if (errFlushTimer.unref) errFlushTimer.unref();
+    }
+    if (typeof enc === 'function') { try { enc(); } catch (_) {} }
+    else if (typeof cb === 'function') { try { cb(); } catch (_) {} }
+    return true;
+  };
+
   input.on('keypress', onKeypress);
   input.on('end', onInputEnd);
   if (input.setRawMode) {
@@ -471,27 +734,15 @@ function createTui(options = {}) {
   }
   if (input.resume) input.resume();
   readline.emitKeypressEvents(input);
-  output.write('\x1b[?2004h'); // enable bracketed paste in terminal emulator
+  rawOutWrite('\x1b[?2004h'); // enable bracketed paste in terminal emulator
+  if (options.clearScreenOnStart !== false) rawOutWrite('\x1b[2J\x1b[H');
 
-  function writeLineTty(text, colorFn) {
-    if (closed) return;
-    const body = String(text);
-    // If a stream line is open, break onto a fresh line first — never clearLine over streamed tokens:
-    breakStreamLine();
-    // Erase editor block only if editor is currently drawn on screen below output:
-    if (editorOnScreen) eraseEditor();
-    try { readline.cursorTo(output, 0); } catch (_) {}
-    const colored = colorFn ? colorFn(body) : body;
-    output.write(colored + '\n');
-    scheduleEditorRedraw();
-  }
+  resizeListener = () => { redrawNow(); };
+  if (output.on) output.on('resize', resizeListener);
 
-  function writeRawLineTty(text) {
-    if (closed) return;
-    breakStreamLine();
-    if (editorOnScreen) eraseEditor();
-    output.write(text + '\n');
-    scheduleEditorRedraw();
+  if (captureProc) {
+    process.stdout.write = hookedStdoutWrite;
+    process.stderr.write = hookedStderrWrite;
   }
 
   function requestQuitFromCtrlC() {
@@ -499,7 +750,7 @@ function createTui(options = {}) {
     closeInternal();
     if (options.onQuit) {
       Promise.resolve(options.onQuit()).catch(e => {
-        try { output.write('(quit cleanup error: ' + String(e && e.message || e) + ')\n'); } catch (_) {}
+        try { origStdoutWrite.call(process.stdout, '(quit cleanup error: ' + String(e && e.message || e) + ')\n'); } catch (_) {}
       });
     }
   }
@@ -507,56 +758,76 @@ function createTui(options = {}) {
   function closeInternal() {
     if (closed) return;
     closed = true;
-    if (redrawHandle !== null) { clearImmediate(redrawHandle); redrawHandle = null; }
+    if (redrawHandle !== null) { clearTimeout(redrawHandle); redrawHandle = null; }
+    if (errFlushTimer) { clearTimeout(errFlushTimer); errFlushTimer = null; }
     input.removeListener('keypress', onKeypress);
     input.removeListener('end', onInputEnd);
-    try { output.write('\x1b[?2004l'); } catch (_) {} // disable bracketed paste
+    if (resizeListener && output.removeListener) output.removeListener('resize', resizeListener);
+    if (captureProc) {
+      if (process.stdout.write === hookedStdoutWrite) process.stdout.write = origStdoutWrite;
+      if (process.stderr.write === hookedStderrWrite) process.stderr.write = origStderrWrite;
+      if (errCarry) { try { origStderrWrite.call(process.stderr, errCarry); } catch (_) {} errCarry = ''; }
+    }
+    try { rawOutWrite('\x1b[?2004l'); } catch (_) {} // disable bracketed paste
+    try { rawOutWrite('\x1b[' + ((Number(output.rows) || 40)) + ';1H\n'); } catch (_) {}
     if (input.setRawMode) {
       try { input.setRawMode(wasRawMode); } catch (_) {}
     }
   }
 
-  drawEditor();
+  redrawNow();
 
   return {
     get isTty() { return true; },
     get closed() { return closed; },
-    writeLine: writeLineTty,
-    writeRawLine: writeRawLineTty,
-    info: (t) => writeLineTty(t, ansi.gray),
-    user: (t) => writeLineTty(t, ansi.cyan),
-    model: (t) => writeLineTty(t, ansi.green),
-    tool: (t) => writeLineTty(t, ansi.magenta),
-    peer: (t, which) => writeLineTty(t, which === 'strata' ? ansi.blue : ansi.yellow),
-    error: (t) => writeLineTty(t, ansi.red),
+    get timestamps() { return timestamps; },
+    get cutBuffer() { return cutBuffer; },
+    toggleTimestamps(force) {
+      timestamps = typeof force === 'boolean' ? force : !timestamps;
+      redrawNow();
+      return timestamps;
+    },
+    writeLine: (t) => pushToolEntry(t, 'gray'),
+    writeRawLine: (t) => pushToolEntry(t, 'gray'),
+    info: (t) => pushToolEntry(t, 'gray'),
+    user: (t) => pushChatEntry(t, 'cyan'),
+    model: (t) => pushChatEntry(t, 'green'),
+    tool: (t) => pushToolEntry(t, 'magenta'),
+    peer: (t, which) => pushChatEntry(t, which === 'strata' ? 'blue' : 'yellow'),
+    error: (t) => pushToolEntry(t, 'red'),
     setPrompt(p) { promptLabel = String(p || 'you> '); redrawNow(); },
     beginStream(prefixLabel) {
-      if (closed || streaming) return;
-      if (redrawHandle !== null) { clearImmediate(redrawHandle); redrawHandle = null; }
-      if (editorOnScreen) eraseEditor();
-      if (prefixLabel) output.write(ansi.green(prefixLabel));
-      streaming = true;
+      if (closed || streamEntry) return;
+      streamEntry = { text: String(prefixLabel || ''), color: 'green', ts: hmsNow() };
+      redrawNow();
     },
     streamToken(text) {
-      if (!closed) output.write(ansi.green(text));
+      if (closed) return;
+      if (!streamEntry) streamEntry = { text: '', color: 'green', ts: hmsNow() };
+      streamEntry.text += String(text);
+      scheduleRedraw();
     },
     endStream() {
-      if (!streaming) return;
-      breakStreamLine();
-      scheduleEditorRedraw();
+      if (!streamEntry) return;
+      chatEntries.push(streamEntry);
+      if (chatEntries.length > 400) chatEntries.shift();
+      streamEntry = null;
+      redrawNow();
     },
     attachImageFile(filePath) {
       const res = loadImageFile(filePath);
       if (!res.ok) return res;
       imageSeq += 1;
       const label = '[Image #' + imageSeq + ']';
-      pendingImages.push(Object.assign({}, res.image, { label }));
+      pendingImages.push(Object.assign({}, res.image, { label, path: res.image.path, bytes: res.image.bytes }));
       insertTextAtCursor(label + ' ');
       redrawNow();
       return { ok: true, label, path: res.image.path, bytes: res.image.bytes };
     },
     get pendingImages() { return pendingImages.slice(); },
     get draftLines() { return lines.slice(); },
+    get chatLines() { return chatEntries.map(e => e.text); },
+    get toolLines() { return toolEntries.map(e => e.text); },
     close() { closeInternal(); },
   };
 }

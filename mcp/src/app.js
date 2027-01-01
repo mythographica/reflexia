@@ -19,11 +19,17 @@ const BANNER_HELP = [
   '  /stats             status of agent, brain, model endpoint, peers',
   '  /chats             list runtime-configured chat connections (live add/remove via chat_connections tool or MCP — no restart)',
   '  /image <path>      attach an image file (PNG/JPEG/WebP/GIF) to send with your next message',
+  '  /timestamps (/ts)  toggle HH:MM:SS timestamps on chat & tooling lines',
+  '',
+  'Screen layout (interactive terminal): top ~1/3 = tooling / system / inner reflections pane; bottom ~2/3 = chat pane.',
   '',
   'Typing keys (interactive terminal):',
   '  Enter              submit whole message (default /seat local posts into shared local room log and agent replies there too)',
   '  Ctrl+J / Alt+Enter insert newline into draft WITHOUT submitting (Shift+Enter where terminal supports)',
-  '  Ctrl+V             paste image from clipboard (attaches [Image #N]) or paste text from clipboard',
+  '  Ctrl+W             cut word before cursor into INTERNAL cut buffer (not OS clipboard)',
+  '  Ctrl+K             cut current line into INTERNAL cut buffer',
+  '  Ctrl+U             paste from INTERNAL cut buffer at cursor (repeatable — independent of Ctrl+C/Ctrl+V)',
+  '  Ctrl+V             paste image from clipboard (attaches [Image #N]) or paste text from system clipboard',
   '  Multi-line paste   pasting text with newlines inserts lines into draft, never fires per-line turns',
   '  /seat <local|self|k185|strata>  where plain messages go (default: local = shared local room file; self = direct private turn)',
   '  @k185 <text>       send directly to k185 on chat_3 (bypasses local model)',
@@ -428,14 +434,29 @@ async function createApp(options = {}) {
 
   if (isStrataProfile) {
     const { createStrataProfile } = require('./strata-profile');
-    const deliver = (text, seatOverride) => {
+    // Route inner self-reflections and working prose to the tooling/reflections pane (not room chat),
+    // while real final replies and explicit chatRoom.post calls go to chat pane AND room log once:
+    const deliver = (text, metaOrSeat) => {
       if (!text) return;
-      if (tui) tui.model((seatOverride || agentRoomSeat) + '> ' + text);
-      events.push({ kind: 'strata-output', text });
-      if (events.length > 500) events.shift();
-      if (localRoomEnabled) {
-        try { peers.sendStrata(text, seatOverride || agentRoomSeat, 'local'); } catch (_) {}
+      const meta = (metaOrSeat && typeof metaOrSeat === 'object')
+        ? metaOrSeat
+        : { kind: 'chat-post', seat: metaOrSeat };
+      const kind = meta.kind || 'final';
+      if (kind === 'self-prompt') {
+        if (tui) tui.info('[' + agentRoomSeat + ' reflection] ' + text);
+        events.push({ kind: 'strata-reflection', text });
+      } else if (kind === 'intermediate') {
+        if (tui) tui.tool('[' + agentRoomSeat + ' working] ' + text);
+        events.push({ kind: 'strata-working', text });
+      } else {
+        const seat = meta.seat || agentRoomSeat;
+        if (tui) tui.model(seat + '> ' + text);
+        events.push({ kind: 'strata-output', text });
+        if (localRoomEnabled) {
+          try { peers.sendStrata(text, seat, 'local'); } catch (_) {}
+        }
       }
+      if (events.length > 500) events.splice(0, events.length - 500);
     };
     strataProfile = createStrataProfile({
       strataHome,
@@ -451,8 +472,8 @@ async function createApp(options = {}) {
       localRoomLog,
       mcpBrain: brain,
       peers,
-      onOutput: (text) => deliver(text),
-      onChatRoomPost: (text, seat) => deliver(text, seat),
+      onOutput: (text, meta) => deliver(text, meta),
+      onChatRoomPost: (text, seat) => deliver(text, seat || agentRoomSeat),
     });
     // Strata's profile exposes her tools namespace directly on chat connections for convenience:
     globalThis.strataTools = strataProfile.tools;
@@ -537,6 +558,11 @@ async function createApp(options = {}) {
           }
           if (cmd === 'stats') {
             tui.info(JSON.stringify({ busy: agent.busy, brain: brain.stats(), peers: peers.status(), model: { url: modelClient.url, model: modelClient.model }, mcpUrl: mcpServer.url }, null, 2));
+            return;
+          }
+          if (cmd === 'timestamps' || cmd === 'ts') {
+            const on = tui.toggleTimestamps();
+            tui.info('Timestamps ' + (on ? 'ON (HH:MM:SS before chat & tooling lines)' : 'OFF'));
             return;
           }
           if (cmd === 'image') {
