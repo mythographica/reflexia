@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Starter for reflexia/mcp — stdio TUI + loopback HTTP MCP + optional CDP inspector in ONE Node process.
+# Copy to starter.sh (gitignored) and fill MODEL_API_KEY, or export MODEL_API_KEY before running:
+#   cp starter.sh.example starter.sh
+#   # edit starter.sh to put your key into MODEL_API_KEY="..."
+#   chmod 700 starter.sh
+#   ./starter.sh
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# Model endpoint defaults match Kimi coding plan; override to any OpenAI-compatible endpoint if desired:
+export MODEL_CHAT_URL="${MODEL_CHAT_URL:-https://api.kimi.com/coding/v1/chat/completions}"
+export MODEL_NAME="${MODEL_NAME:-k3.2-flash}"
+
+# Fill this in (or export MODEL_API_KEY before launching):
+export MODEL_API_KEY="${MODEL_API_KEY:-}"
+
+# MCP HTTP server (always bound to 127.0.0.1):
+export MCP_PORT="${MCP_PORT:-18777}"
+
+# Optional peer wiring — uncomment and set to your environment paths/URLs:
+# export STRATA_CHAT_LOG="/path/to/strata.chat.log"
+# export CHAT3_URL="https://your-chat-room.example/room"
+# export CHAT3_TOKEN_FILE="/path/to/chat3.token"
+# export PEER_CHAT_SEAT="viktor"
+
+# CDP inspector port on 127.0.0.1 (override with INSPECT_PORT=9229 ./starter.sh or INSPECT_PORT=0 for ephemeral):
+export INSPECT_PORT="${INSPECT_PORT:-9228}"
+
+if [ -z "${MODEL_API_KEY}" ]; then
+  echo "MODEL_API_KEY is empty — edit starter.sh or export MODEL_API_KEY before running." >&2
+  exit 1
+fi
+
+exec node "--inspect=127.0.0.1:${INSPECT_PORT}" ./main.sh "$@"

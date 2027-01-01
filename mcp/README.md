@@ -44,6 +44,20 @@ node --inspect ./main.sh
 
 `main.sh` is a **JavaScript file with a `#!/usr/bin/env node` shebang** — Node executes `.sh` entry files fine when passed explicitly, which gives you the literal `node --inspect ./main.sh` entry shape.
 
+### Optional shell starter (`starter.sh`)
+
+For a one-command launch with env pre-wired, copy and edit the tracked template (your copy is **gitignored** via `mcp/.gitignore`):
+
+```bash
+cd mcp
+cp starter.sh.example starter.sh
+# edit MODEL_API_KEY="..." inside starter.sh (and MCP_PORT / INSPECT_PORT / peer envs if needed)
+chmod 700 starter.sh
+./starter.sh
+```
+
+`starter.sh` fails fast with a clear message if `MODEL_API_KEY` is empty, binds CDP inspector to `127.0.0.1` on `INSPECT_PORT` (default `9228` to avoid clashing with local Strata on `9229`; override `INSPECT_PORT=9229 ./starter.sh` or `INSPECT_PORT=0 ./starter.sh` for an ephemeral port), and forwards extra CLI arguments to `main.sh`. Never commit `starter.sh` — `node scripts/check-secrets.mjs --untracked` from the repo root relies on `.gitignore` to exclude it.
+
 > **Port 9229 already busy (e.g. local Strata `run.js` already holds inspector 9229)?**
 > Node's `--inspect` bind conflict is non-fatal (it prints a warning and keeps running without inspector), or better pick an explicit free inspector port:
 > `node --inspect=9228 ./main.sh` or `node --inspect=0 ./main.sh` (ephemeral port; the chosen `ws://127.0.0.1:<port>` is printed on stderr in `Debugger listening on ...`).
