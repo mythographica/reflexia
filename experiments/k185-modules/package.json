@@ -1,0 +1,12 @@
+{
+  "name": "reflexia-k185-modules",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Runtime-authored JavaScript modules and self-actions authored live by k185, recovered from MnemicModule lineage and self_ext store.",
+  "scripts": {
+    "test": "node tests/k185-modules.test.js"
+  },
+  "dependencies": {
+    "mnemonica": "^1.5.3"
+  }
+}

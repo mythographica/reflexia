@@ -1,0 +1,16 @@
+[Unit]
+Description=k185 read-only Mnemographica 3D HTTP server (in k185-body container loopback)
+After=docker.service k185-tactica-exporter.service
+Requires=docker.service
+
+[Service]
+Type=simple
+# docker exec here lacks --init; stopping docker CLI leaves Node alive in container — clean explicitly.
+ExecStartPre=-/usr/bin/docker exec -u root k185-body pkill -f 'node /home/node/k185-monitor/runtime/serve.js'
+ExecStart=/usr/bin/docker exec -u node -e MONITOR_PORT=18580 -e TACTICA_SRC=/home/node/k185-monitor/tactica-src k185-body node /home/node/k185-monitor/runtime/serve.js
+ExecStopPost=-/usr/bin/docker exec -u root k185-body pkill -f 'node /home/node/k185-monitor/runtime/serve.js'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

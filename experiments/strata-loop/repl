@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# repl [name]  — human seat in the claude↔kimi chat: live colored stream + prompt that posts as <name>.
+# Ctrl-D or /q to leave. Lines typed here reach both agents' listeners instantly.
+set -uo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+LOG="${CHAT_LOG:-$DIR/strata.chat.log}"
+me="${1:-viktor}"
+touch "$LOG"
+
+colorize() {
+  awk -v me="$me" '
+    BEGIN {
+      # claude, kimi and the local seat keep their colors. Every other
+      # seat takes the next one, in the order it first appears.
+      n = split("209 141 43 204 178 105 167 116", palette)
+      nextc = 1
+    }
+    {
+      line = $0
+      # strip the optional YYYY-MM-DD date so old and new prefixes align
+      sub(/^[0-9]{4}-[0-9]{2}-[0-9]{2} /, "", line)
+      c = "\033[0m"
+      if (line ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] /) {
+        split(line, f, " ")
+        seat = f[2]
+        if (seat == "claude>") c = "\033[38;5;173m"
+        else if (seat == "kimi>") c = "\033[38;5;75m"
+        else if (seat == me ">") c = "\033[38;5;114m"
+        else if (seat in color) c = color[seat]
+        else {
+          color[seat] = "\033[38;5;" palette[nextc] "m"
+          c = color[seat]
+          nextc++
+          if (nextc > n) nextc = 1
+        }
+      } else {
+        c = "\033[2m"
+      }
+      printf "\r\033[K%s%s\033[0m\n", c, $0
+      fflush()
+    }'
+}
+
+tail -n "${CHAT_HISTORY:-25}" -F "$LOG" 2>/dev/null > >(colorize) &
+TAIL_PID=$!   # pid of tail itself, so /q really stops the stream
+trap 'kill $TAIL_PID 2>/dev/null; echo; exit 0' INT TERM EXIT
+
+sleep 0.3
+echo -e "\033[2m— joined as $me · @claude / @kimi to address · /q to leave —\033[0m"
+while IFS= read -r -e -p "" line; do
+  [ "$line" = "/q" ] && break
+  [ -z "${line// }" ] && continue
+  history -s "$line"
+  "$DIR/say" "$me" "$line"
+done

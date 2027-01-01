@@ -1,0 +1,60 @@
+{
+  "version": "1.2",
+  "definitions": {
+    "StateNode": {
+      "name": "StateNode",
+      "location": "strata-live:1:1",
+      "kind": "define",
+      "parent": null,
+      "strictChain": true,
+      "blockErrors": false,
+      "fields": [
+        {
+          "name": "current",
+          "type": "field",
+          "optional": false
+        },
+        {
+          "name": "states",
+          "type": "field",
+          "optional": false
+        },
+        {
+          "name": "history",
+          "type": "field",
+          "optional": false
+        }
+      ]
+    },
+    "StateNode.TrafficLight": {
+      "name": "TrafficLight",
+      "location": "strata-live:1:1",
+      "kind": "define",
+      "parent": "StateNode",
+      "strictChain": true,
+      "blockErrors": false,
+      "fields": [
+        {
+          "name": "current",
+          "type": "field",
+          "optional": false
+        },
+        {
+          "name": "states",
+          "type": "field",
+          "optional": false
+        },
+        {
+          "name": "history",
+          "type": "field",
+          "optional": false
+        },
+        {
+          "name": "cycleCount",
+          "type": "field",
+          "optional": false
+        }
+      ]
+    }
+  }
+}

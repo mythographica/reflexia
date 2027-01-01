@@ -1,0 +1,58 @@
+{
+  "mnemicModules": [
+    {
+      "name": "lib/greet",
+      "file": "mnemic-modules/lib/greet.js",
+      "version": 1,
+      "mnemicInstanceId": "k185mod_lib_greet_v1",
+      "bytes": 170
+    },
+    {
+      "name": "main",
+      "file": "mnemic-modules/main.js",
+      "version": 2,
+      "mnemicInstanceId": "k185mod_main_v2",
+      "bytes": 353
+    },
+    {
+      "name": "reflexive-brain",
+      "file": "mnemic-modules/reflexive-brain.js",
+      "version": 2,
+      "mnemicInstanceId": "k185mod_reflexive-brain_v2",
+      "bytes": 20447
+    },
+    {
+      "name": "repl",
+      "file": "mnemic-modules/repl.js",
+      "version": 1,
+      "mnemicInstanceId": "k185mod_repl_v1",
+      "bytes": 4872
+    },
+    {
+      "name": "tools",
+      "file": "mnemic-modules/tools.js",
+      "version": 1,
+      "mnemicInstanceId": "k185mod_tools_v1",
+      "bytes": 6003
+    }
+  ],
+  "selfActions": [
+    {
+      "name": "k185DeepScan",
+      "file": "self-actions/k185DeepScan.js",
+      "bytes": 11127
+    },
+    {
+      "name": "k185ShmProbe",
+      "file": "self-actions/k185ShmProbe.js",
+      "bytes": 5867
+    }
+  ],
+  "selfExtTypes": [
+    {
+      "name": "MeshSmokeAsync",
+      "parent": "Root",
+      "file": "self-ext-types/MeshSmokeAsync.json"
+    }
+  ]
+}

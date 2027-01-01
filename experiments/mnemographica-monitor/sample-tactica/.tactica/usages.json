@@ -1,0 +1,23 @@
+{
+  "version": "1.2",
+  "usages": {
+    "StateNode": [
+      {
+        "location": "strata-live:1:1",
+        "kind": "instantiation",
+        "code": "new StateNode()  // parent_node",
+        "constructorText": "StateNode",
+        "holderScopeId": "strata-local"
+      }
+    ],
+    "StateNode.TrafficLight": [
+      {
+        "location": "strata-live:1:1",
+        "kind": "instantiation",
+        "code": "new TrafficLight()  // light1",
+        "constructorText": "TrafficLight",
+        "holderScopeId": "strata-local"
+      }
+    ]
+  }
+}

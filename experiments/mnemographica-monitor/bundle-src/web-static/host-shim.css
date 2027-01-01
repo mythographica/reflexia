@@ -1,0 +1,29 @@
+/* Standalone browser host theme tokens normally injected by VS Code webview host.
+   Mnemographica's own media/webview.css stays untouched and uses these variables. */
+:root {
+	--vscode-font-family: -apple-system, BlinkMacSystemFont, "Segoe WPC", "Segoe UI", system-ui, Ubuntu, "Droid Sans", sans-serif;
+	--vscode-editor-font-family: Menlo, Monaco, "Courier New", monospace;
+	--vscode-editor-background: #1e1e1e;
+	--vscode-foreground: #cccccc;
+	--vscode-button-background: #0e639c;
+	--vscode-button-foreground: #ffffff;
+	--vscode-button-hoverBackground: #1177bb;
+	--vscode-descriptionForeground: #9d9d9d;
+	--vscode-dropdown-background: #3c3c3c;
+	--vscode-dropdown-border: #454545;
+	--vscode-dropdown-foreground: #cccccc;
+	--vscode-editorHoverWidget-background: #252526;
+	--vscode-editorHoverWidget-border: #454545;
+	--vscode-editorHoverWidget-foreground: #cccccc;
+	--vscode-editorWarning-foreground: #cca700;
+	--vscode-errorBackground: #5a1d1d;
+	--vscode-errorForeground: #f48771;
+	--vscode-focusBorder: #007fd4;
+	--vscode-input-background: #3c3c3c;
+	--vscode-input-border: #454545;
+	--vscode-input-foreground: #cccccc;
+	--vscode-panel-border: #454545;
+	--vscode-titleBar-activeBackground: #3c3c3c;
+	--vscode-titleBar-activeForeground: #cccccc;
+	--vscode-toolbar-hoverBackground: rgba(90, 93, 94, 0.31);
+}

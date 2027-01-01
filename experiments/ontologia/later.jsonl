@@ -1,0 +1,3 @@
+{"id":"d","type":"Encounter","text":"Months later, at a different table, Ren left an empty chair beside the door."}
+{"id":"e","type":"KeepingAPlace","parent":"d","links":["a"],"text":"Ren wrote, ‘Only today did I find a name for what I do when I leave space for somebody who might come.’"}
+{"id":"f","type":"Recollection","parent":"b","links":["e"],"text":"Ira remembered setting out two cups by habit. The second one was for rinsing a brush."}

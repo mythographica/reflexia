@@ -1,0 +1,24 @@
+name: Wonder 01
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # This public repository uses SHA-256 object IDs. Fetch the named
+      # ref and verify it still points at the exact commit under test.
+      - name: Check out the event commit
+        run: |
+          git init --object-format=sha256 .
+          git fetch --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_REF"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test experiments/wonder-01/wonder.test.ts

@@ -1,0 +1,16 @@
+services:
+  room:
+    build: .
+    command: ["node", "--inspect=127.0.0.1:9229", "room.js", "--went"]
+    stdin_open: true
+    volumes:
+      - ./factories:/app/factories:ro
+    network_mode: none
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 96
+    mem_limit: 768m
+    cpus: 1.0
+    init: true

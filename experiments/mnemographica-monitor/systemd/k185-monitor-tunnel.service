@@ -1,0 +1,20 @@
+[Unit]
+Description=k185 read-only Mnemographica 3D SSH tunnel via pinggy.io (outbound only)
+# Decoupled from web service so web restarts never rotate URL.
+After=docker.service k185-monitor-web.service network-online.target
+Requires=docker.service
+# Safety bound against tight reconnect loops.
+StartLimitIntervalSec=300
+StartLimitBurst=8
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/docker exec -u root k185-body pkill -f 'a.pinggy.io'
+# Free pinggy tunnels expire after ~60 min and exit; Restart=always rotates URL cleanly.
+ExecStart=/usr/bin/docker exec -u node k185-body /usr/bin/ssh -T -p 443 -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/home/node/.ssh/known_hosts -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -R 0:127.0.0.1:18580 a.pinggy.io
+ExecStopPost=-/usr/bin/docker exec -u root k185-body pkill -f 'a.pinggy.io'
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

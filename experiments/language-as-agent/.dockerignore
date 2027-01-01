@@ -1,0 +1,7 @@
+*
+!package*.json
+!*.js
+!dispatch.cc
+!Dockerfile
+!factories
+!factories/*.js

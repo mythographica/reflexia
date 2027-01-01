@@ -1,0 +1,16 @@
+# Template unit — replace __LANG_AS_AGENT_DIR__ with your checkout's experiments/language-as-agent path and set REFLEXIA_ENV_FILE.
+[Unit]
+Description=Optional k185 direct chat_3 relay (only needed for unpatched bridge without native mid-turn absorption)
+After=reflexia-room.service docker.service network-online.target
+Wants=reflexia-room.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 __LANG_AS_AGENT_DIR__/direct_chat_relay.py
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

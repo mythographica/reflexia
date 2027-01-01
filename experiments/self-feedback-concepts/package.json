@@ -1,0 +1,16 @@
+{
+  "name": "reflexia-self-feedback-concepts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tested prototypes for ThinkingNeuron cells, reflexive synaptic graph, distributed mind fields and value-measured production.",
+  "scripts": {
+    "test": "node test_reflexive.js && node test_thinking_neuron.js && node test_distributed_mind.js && node test_mnem_mesh.js"
+  },
+  "dependencies": {
+    "mnemonica": "^1.5.3",
+    "typeomatica": "^0.3.67"
+  },
+  "devDependencies": {
+    "ws": "^8.18.0"
+  }
+}

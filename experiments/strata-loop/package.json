@@ -1,0 +1,14 @@
+{
+	"name": "reflexia-strata-loop",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Free main-thread JS REPL agent loop + strata-tools for a local model living inside a Node.js process (Mnemonica runtime).",
+	"main": "agent-loop.js",
+	"scripts": {
+		"start": "node example-run.js",
+		"test": "node test.js"
+	},
+	"dependencies": {
+		"mnemonica": "^1.5.3"
+	}
+}

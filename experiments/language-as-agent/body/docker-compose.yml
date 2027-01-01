@@ -1,0 +1,15 @@
+services:
+  body:
+    build: .
+    image: k185-body:latest
+    container_name: k185-body
+    restart: unless-stopped
+    user: "node"
+    working_dir: /home/node
+    environment:
+      - HOME=/home/node
+    volumes:
+      - ${K185_HOME_DIR:-./k185-home}:/home/node
+    mem_limit: 600m
+    cpus: 1.0
+    pids_limit: 150

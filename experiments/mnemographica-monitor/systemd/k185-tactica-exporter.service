@@ -1,0 +1,13 @@
+# Template unit — replace __REPO_ROOT__ (checkout root) and __HOST_MONITOR_DIR__ (host monitor share dir).
+[Unit]
+Description=k185 .tactica snapshot exporter for read-only 3D monitor
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 __REPO_ROOT__/experiments/mnemographica-monitor/export_tactica.py __HOST_MONITOR_DIR__/tactica-src --loop 10
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,4 @@
+node_modules/
+bundle/
+tactica-src/
+*.tmp

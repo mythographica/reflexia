@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# say <from> [text...]   — append a message to the claude↔kimi bus (text from args or stdin).
+# Every line is prefixed "<time> <from>> " so listeners can filter per author.
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+LOG="${CHAT_LOG:-$DIR/strata.chat.log}"
+from="${1:?usage: say <from> [text...]}"; shift
+if [ $# -gt 0 ]; then msg="$*"; else msg="$(cat)"; fi
+ts="$(date '+%Y-%m-%d %H:%M:%S')"
+{
+  flock 9
+  printf '%s\n' "$msg" | sed "s/^/$ts $from> /" >&9
+} 9>>"$LOG"

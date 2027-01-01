@@ -1,0 +1,13 @@
+node_modules/
+*.node
+__pycache__/
+.env*
+*.log
+k185-home/
+body/k185-home/
+
+k185-native-test-*/
+k185-web-test-*/
+retry-test-*/
+invoke-test-*/
+worker-routes-test-*/

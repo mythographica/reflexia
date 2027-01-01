@@ -1,0 +1,33 @@
+# Dependencies and native build outputs
+node_modules
+*.node
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Secrets and local env files (env.example templates are allowed)
+.env
+.env.*
+*.token
+*.pem
+*.key
+secrets/
+!env.example
+
+# Logs and local runtime state
+*.log
+k185-state/
+reflexia.env
+.venv/
+*.tmp
+state.json
+inspector-info.json
+
+# Generated bundles & test scratch dirs
+experiments/mnemographica-monitor/bundle/
+experiments/mnemographica-monitor/tactica-src/
+experiments/strata-loop/work/
+experiments/language-as-agent/*-test-*/
+experiments/language-as-agent/k185-home/
+experiments/language-as-agent/body/k185-home/
