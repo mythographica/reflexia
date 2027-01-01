@@ -33,58 +33,50 @@ const BUILTIN_TOOL_NAMES = BUILTIN_SPECS.map(s => s.name);
 async function createApp(options = {}) {
   const stateDir = options.stateDir || process.env.AGENT_STATE_DIR || require('node:path').resolve(__dirname, '..', 'state');
   const events = []; // ring buffer for headless/test observers
-  const tuiListeners = [];
 
   let tui = null;
   let mcpServer = null;
   let peers = null;
   let defaultSeat = 'self';
+  let streamOpen = false; // true while inline model tokens are open on current terminal line
+
+  function closeOpenStream() {
+    if (streamOpen) {
+      streamOpen = false;
+      if (tui) tui.endStream();
+    }
+  }
 
   function emitEvent(ev) {
     events.push(ev);
     if (events.length > 500) events.shift();
     if (!tui) return;
     if (ev.kind === 'model-token') {
-      if (ev._first) tui.beginStream('agent> ');
+      if (!streamOpen) { tui.beginStream('agent> '); streamOpen = true; }
       tui.streamToken(ev.text);
     } else if (ev.kind === 'model-step') {
+      closeOpenStream();
       if (ev.step > 1) tui.info('[step ' + ev.step + ']');
     } else if (ev.kind === 'assistant-text') {
-      // If model did not stream tokens, print full text here:
-      tui.endStream();
-      if (ev.text) tui.model('agent> ' + ev.text);
+      // If tokens were already streamed inline, just close the line; else print full text once:
+      if (streamOpen) closeOpenStream();
+      else if (ev.text) tui.model('agent> ' + ev.text);
     } else if (ev.kind === 'tool-call') {
+      closeOpenStream();
       tui.tool('[tool] ' + ev.name + '(' + JSON.stringify(ev.args).slice(0, 220) + ')');
     } else if (ev.kind === 'tool-result') {
+      closeOpenStream();
       tui.tool('  -> ' + (ev.ok ? 'ok' : 'error') + ': ' + String(ev.preview || '').slice(0, 220));
     } else if (ev.kind === 'tool-defined') {
+      closeOpenStream();
       tui.info('[brain] ' + (ev.replaced ? 'upgraded' : 'invented') + ' tool "' + ev.name + '" v' + ev.version);
     } else if (ev.kind === 'tool-removed') {
+      closeOpenStream();
       tui.info('[brain] removed tool "' + ev.name + '"');
     } else if (ev.kind === 'error') {
+      closeOpenStream();
       tui.error('[error] ' + ev.error);
     }
-  }
-
-  // Track whether streamed tokens arrived so assistant-text doesn't double-print:
-  let sawTokenInStep = false;
-  const origEmit = emitEvent;
-  function onEvent(ev) {
-    if (ev.kind === 'model-token') {
-      if (!sawTokenInStep) { sawTokenInStep = true; ev._first = true; }
-    } else if (ev.kind === 'assistant-text') {
-      if (sawTokenInStep) {
-        // Already streamed live to screen: end stream and print newline cleanly via TUI once:
-        if (tui) {
-          tui.writeRawLine('');
-        }
-        sawTokenInStep = false;
-        events.push(ev);
-        if (events.length > 500) events.shift();
-        return;
-      }
-    }
-    origEmit(ev);
   }
 
   const modelOpts = {
@@ -123,14 +115,13 @@ async function createApp(options = {}) {
   const agent = options.agentLoop || createAgentLoop({
     brain, modelClient, peers, stateDir,
     maxSteps: options.maxSteps,
-    onEvent,
+    onEvent: emitEvent,
   });
 
   async function runUserText(text, fromMcp = false) {
     const clean = String(text || '').trim();
     if (!clean) return { ok: false, replyText: 'Empty input' };
     const r = await agent.runTurn(clean);
-    if (fromMcp && r.replyText && !sawTokenInStep && tui) tui.model('agent> ' + r.replyText);
     return r;
   }
 

@@ -15,6 +15,7 @@ function createTui(options = {}) {
 
   const onLine = options.onLine || (() => {});
   let closed = false;
+  let streaming = false; // inline token stream open on current line — NEVER clearLine over it
 
   const rl = readline.createInterface({
     input,
@@ -32,9 +33,17 @@ function createTui(options = {}) {
     } catch (_) {}
   }
 
+  function breakStreamLine() {
+    if (streaming) {
+      output.write('\n');
+      streaming = false;
+    }
+  }
+
   function writeLine(text, colorFn) {
     if (closed) return;
     const body = String(text);
+    breakStreamLine(); // always get onto a fresh empty line before clearing prompt
     if (isTty) {
       clearPromptLine();
       const colored = colorFn ? colorFn(body) : body;
@@ -47,6 +56,7 @@ function createTui(options = {}) {
 
   function writeRawLine(text) {
     if (closed) return;
+    breakStreamLine();
     if (isTty) {
       clearPromptLine();
       output.write(text + '\n');
@@ -83,17 +93,19 @@ function createTui(options = {}) {
     peer: (t, which) => writeLine(t, which === 'strata' ? ansi.blue : ansi.yellow),
     error: (t) => writeLine(t, ansi.red),
     setPrompt(p) { rl.setPrompt(p); if (isTty) try { rl.prompt(true); } catch (_) {} },
-    // Streaming output: clear prompt once at stream start, stream chunks inline, newline + prompt restore at end.
+    // Streaming output: clear prompt ONCE at stream start, write prefix inline (no newline), then stream chunks.
     beginStream(prefixLabel) {
-      if (!isTty) return;
-      clearPromptLine();
-      if (prefixLabel) output.write(ansi.green(prefixLabel + '\n'));
+      if (closed || streaming) return;
+      if (isTty) clearPromptLine();
+      if (prefixLabel) output.write(isTty ? ansi.green(prefixLabel) : prefixLabel);
+      streaming = true;
     },
     streamToken(text) {
       output.write(isTty ? ansi.green(text) : text);
     },
     endStream() {
-      output.write('\n');
+      if (!streaming) return; // never emit stray blank lines when no stream is open
+      breakStreamLine();
       if (isTty) { try { rl.prompt(true); } catch (_) {} }
     },
     close() {
