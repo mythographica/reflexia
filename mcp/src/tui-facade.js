@@ -103,10 +103,12 @@ function createTuiFacade(tuiOptions = {}, factory) {
     lastPrompt = String(p || 'you> ');
     return origSetPrompt(p);
   };
-  // Expose control methods on facade:
+  // Expose control methods on facade (`backend` = front-end UI implementation plugged into the one unchanged brain):
   facade.replace = replace;
+  facade.replaceFrontend = replace;
   facade.reset = reset;
   facade.getBackend = () => current;
+  facade.getFrontend = () => current;
 
   return facade;
 }
