@@ -122,6 +122,8 @@ async function createApp(options = {}) {
   const agent = options.agentLoop || createAgentLoop({
     brain, modelClient, peers, stateDir,
     maxSteps: options.maxSteps,
+    historyCharCap: options.historyCharCap,
+    failLoopLimit: options.failLoopLimit,
     onEvent: emitEvent,
   });
 

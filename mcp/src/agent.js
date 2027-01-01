@@ -164,8 +164,15 @@ function createAgentLoop(options) {
   const { brain, modelClient, peers, onEvent = () => {} } = options;
   const stateDir = options.stateDir;
   const historyPath = path.join(stateDir, 'conversation.json');
-  const maxSteps = Number(options.maxSteps || process.env.AGENT_MAX_STEPS) > 0 ? Number(options.maxSteps || process.env.AGENT_MAX_STEPS) : 25;
-  const historyCharCap = Number(options.historyCharCap || process.env.AGENT_HISTORY_CHAR_CAP) > 0 ? Number(options.historyCharCap || process.env.AGENT_HISTORY_CHAR_CAP) : 120000;
+  // No artificial step budget by default (0 / unset -> Infinity): a healthy turn runs until the model finishes,
+  // operator aborts, a real model/API error occurs, or the real-bug identical-failure breaker fires.
+  // Explicit positive maxSteps / AGENT_MAX_STEPS is still honored when the operator explicitly sets one:
+  const rawMaxSteps = options.maxSteps !== undefined ? options.maxSteps : process.env.AGENT_MAX_STEPS;
+  const maxSteps = Number(rawMaxSteps) > 0 ? Number(rawMaxSteps) : Infinity;
+  const historyCharCap = Number(options.historyCharCap || process.env.AGENT_HISTORY_CHAR_CAP) > 0 ? Number(options.historyCharCap || process.env.AGENT_HISTORY_CHAR_CAP) : 600000;
+  // Real-bug circuit breaker — triggers ONLY on consecutive identical tool FAILURES (never on exploration or varied calls):
+  const failLoopLimit = options.failLoopLimit !== undefined ? Number(options.failLoopLimit)
+    : (process.env.AGENT_FAIL_LOOP_LIMIT !== undefined ? Number(process.env.AGENT_FAIL_LOOP_LIMIT) : 10);
   const allowShell = options.allowShell !== undefined ? options.allowShell : process.env.AGENT_ALLOW_SHELL !== '0';
 
   let history = [];
@@ -180,7 +187,7 @@ function createAgentLoop(options) {
   function saveHistory() {
     try {
       const tmp = historyPath + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(history.slice(-200)), 'utf8');
+      fs.writeFileSync(tmp, JSON.stringify(history), 'utf8');
       fs.renameSync(tmp, historyPath);
     } catch (e) { onEvent({ kind: 'error', error: 'history save: ' + e.message }); }
   }
@@ -233,7 +240,7 @@ function createAgentLoop(options) {
       'When you discover a repeated need or lack a capability while talking with your human, craft a tool or type method for it (use testSource self-tests to prove it works before promoting!).',
       'Store durable insights as Mnemonica notes with `memory_note` (they survive context compaction). Use `run_js` or `add_type_method` to inspect and extend your own structures directly.',
       'Model roles: you think via your model. Optional Jev models are for priority choices (not installed unless configured); Qwen/Z.ai are image/tooling models if bridged.',
-      'Be honest about what is verified vs assumed; keep turns focused and do not loop on empty words. Measure real time and results.',
+      'Be honest about what is verified vs assumed; keep turns focused and do not loop on empty words. Measure real time and results. There is NO artificial step ceiling on your turns — keep building and verifying for as many steps as real work takes; turns end when you finish, when the operator interrupts, or on real failure loops (repeated identical failing tool calls are stopped by a circuit breaker so avoid repeating identical errors — change approach instead).',
       'Operator conversation vs work: when the operator states a TUI feature wish (e.g. multiline input, image paste) that belongs to your host TUI code or harness, answer concisely and ask/propose before launching shell spelunking — do NOT spend many steps reverse-engineering binaries, keymaps or other agents\' private session directories/logs (~/.kimi-code/sessions, other agents\' media) on your own initiative.',
       'If the operator pastes or attaches an image, it arrives as image_url blocks in your user message (you have image_in vision capability).',
     ];
@@ -308,6 +315,9 @@ function createAgentLoop(options) {
     let lastContent = '';
     let stepsDone = 0;
     let stoppedEarly = false;
+    let lastFailSig = null;
+    let consecSameFails = 0;
+    let bugLoopReason = '';
 
     try {
       for (let step = 1; step <= maxSteps; step++) {
@@ -350,14 +360,32 @@ function createAgentLoop(options) {
             try { out = await executeAnyTool(name, tArgs); }
             catch (e) { out = { ok: false, error: String(e && e.message || e).slice(0, 1000) }; }
             onEvent({ kind: 'tool-result', name, ok: Boolean(out && out.ok), preview: safeStringify(out, 300) });
+            // Track genuine failure-loop signal (identical tool + args + error repeating consecutively):
+            if (out && out.ok === false) {
+              const sig = name + ':' + safeStringify(tArgs || {}, 2000) + '|' + String(out.error || '').slice(0, 120);
+              if (sig === lastFailSig) consecSameFails += 1;
+              else { lastFailSig = sig; consecSameFails = 1; }
+            } else {
+              lastFailSig = null;
+              consecSameFails = 0;
+            }
           }
           history.push({ role: 'tool', tool_call_id: tcId, content: safeStringify(out, 30000) });
         }
         saveHistory();
         if (signal.aborted) { stoppedEarly = true; break; }
+        if (failLoopLimit > 0 && consecSameFails >= failLoopLimit) {
+          bugLoopReason = 'identical tool call failed ' + consecSameFails + ' times in a row (' + String(lastFailSig || '').slice(0, 220) + ')';
+          onEvent({ kind: 'error', error: 'Stopped on real bug loop — ' + bugLoopReason });
+          break;
+        }
       }
       saveHistory();
-      return { ok: !stoppedEarly, replyText: lastContent || (stoppedEarly ? '(Turn stopped.)' : '(Step budget ' + maxSteps + ' reached — pausing turn cleanly with context saved.)'), steps: stepsDone, aborted: stoppedEarly };
+      if (bugLoopReason) {
+        const msg = '(Stopped on real failure loop: ' + bugLoopReason + ')';
+        return { ok: false, replyText: lastContent ? lastContent + '\n' + msg : msg, steps: stepsDone, aborted: false, bugLoop: true, reason: bugLoopReason };
+      }
+      return { ok: !stoppedEarly, replyText: lastContent || (stoppedEarly ? '(Turn stopped.)' : '(Explicit step budget ' + maxSteps + ' reached — pausing turn cleanly with context saved.)'), steps: stepsDone, aborted: stoppedEarly };
     } catch (err) {
       // If model request failed mid-turn, ensure trailing assistant tool_calls have matching tool results:
       trimHistoryInBatch();
