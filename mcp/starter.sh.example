@@ -24,6 +24,13 @@ export MCP_PORT="${MCP_PORT:-18777}"
 # export CHAT3_TOKEN_FILE="/path/to/chat3.token"
 # export PEER_CHAT_SEAT="viktor"
 
+# Default local room (standard <YYYY-MM-DD HH:MM:SS> <seat>> text protocol, shared via bin/say & bin/next):
+# export LOCAL_ROOM_LOG="$PWD/state/room.chat.log"   # default <stateDir>/room.chat.log
+# export AGENT_SEAT="agent"                          # seat the local agent posts replies under in the local room
+
+# node-tail main-realm REPL tail backdoor (default enabled, files in <stateDir>/backdoor-repl.{in,out}.log):
+# export AGENT_TAIL_REPL=0                           # set 0 to disable the tail backdoor
+
 # CDP inspector port on 127.0.0.1 (override with INSPECT_PORT=9229 ./starter.sh or INSPECT_PORT=0 for ephemeral):
 export INSPECT_PORT="${INSPECT_PORT:-9228}"
 

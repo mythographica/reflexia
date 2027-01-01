@@ -63,7 +63,7 @@ test('chat_connections configures chat3 and chatlog rooms live without restart, 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reflexia-peers-dyn-'));
   const app = await createApp({
     headless: true, mcpPort: 0, stateDir: dir, apiKey: 'k', modelUrl: 'http://127.0.0.1:9/unused',
-    brain3dRefreshIntervalMs: 600000,
+    brain3dRefreshIntervalMs: 600000, localRoom: false, tailRepl: false,
   });
   t.after(async () => { await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 

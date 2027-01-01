@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# say <from> [text...]  — append a message to the local chat room log on the standard chat_s protocol.
+# Every line is prefixed "<YYYY-MM-DD HH:MM:SS> <from>> " so listeners can filter per author.
+# Log resolution: $CHAT_LOG -> ${AGENT_STATE_DIR}/room.chat.log -> ../state/room.chat.log (default mcp/state/room.chat.log).
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+LOG="${CHAT_LOG:-${AGENT_STATE_DIR:-$DIR/../state}/room.chat.log}"
+from="${1:?usage: say <from> [text...]}"; shift
+if [ $# -gt 0 ]; then msg="$*"; else msg="$(cat)"; fi
+ts="$(date '+%Y-%m-%d %H:%M:%S')"
+{
+  flock 9
+  printf '%s\n' "$msg" | sed "s/^/$ts $from> /" >&9
+} 9>>"$LOG"

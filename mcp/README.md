@@ -79,7 +79,14 @@ MCP for Kimi: http://127.0.0.1:18777/mcp · CDP inspector: --inspect flag (defau
 | `AGENT_MODEL` or `MODEL_NAME` | `k3.2-flash` | Model name sent in requests |
 | `MCP_PORT` | `18777` | Loopback MCP HTTP port on `127.0.0.1` (always bound to loopback; `0` picks an ephemeral port) |
 | `MCP_AUTH_TOKEN` | unset | Optional Bearer token required on MCP POSTs (leave unset for local single-user loopback, set if exposing beyond) |
-| `AGENT_STATE_DIR` | `./state` inside `mcp/` | Where `brain-state.json`, `journal.jsonl` and `conversation.json` live (gitignored) |
+| `AGENT_STATE_DIR` | `./state` inside `mcp/` | Where `brain-state.json`, `journal.jsonl`, `conversation.json`, default `room.chat.log`, `images/` and `backdoor-repl.*.log` live (gitignored) |
+| `LOCAL_ROOM_LOG` / `LOCAL_CHAT_LOG` | `<stateDir>/room.chat.log` | Default shared local room chat log file (standard `<YYYY-MM-DD HH:MM:SS> <seat>> text` protocol; also registered as connection `local`) |
+| `AGENT_LOCAL_ROOM` | `1` (enabled) | Set `0` to disable the built-in default local room (then TUI default seat falls back to `self`) |
+| `AGENT_SEAT` | `agent` | Seat name the local agent posts replies under in the default local room |
+| `AGENT_LOCAL_ROOM_POLL_MS` | `700` | Poller interval for external lines appended to the default local room |
+| `AGENT_LOCAL_ROOM_BURST_MS` | `900` | Debounce/coalesce window for external local-room lines before triggering a model turn |
+| `AGENT_TAIL_REPL` | `1` (enabled) | Set `0` to disable the `node-tail` main-realm REPL tail backdoor |
+| `TAIL_REPL_IN` / `TAIL_REPL_OUT` | `<stateDir>/backdoor-repl.in.log` / `.out.log` | Override tail REPL backdoor input/output file paths |
 | `AGENT_ALLOW_SHELL` | `1` | Set `AGENT_ALLOW_SHELL=0` to remove/disable the `sh` shell tool |
 | `AGENT_MAX_STEPS` | **unset (`0` = unlimited)** | No artificial step ceiling by default — a turn ends when the model stops requesting tools, operator aborts (`/stop` / Ctrl+C), a real model/API error occurs, or the real-bug loop breaker fires. Setting a positive integer explicitly enforces a budget. |
 | `AGENT_FAIL_LOOP_LIMIT` | `10` | Real-bug circuit breaker threshold: stops turn ONLY after this many **consecutive identical failing tool calls** (same name + args + error). Never limits varied calls or successes. `0` disables it. |
@@ -159,6 +166,71 @@ When stdin and stdout are a real TTY (interactive terminal like Guake/GNOME Term
 - **Draft safety against async output:** the interactive editor keeps draft lines in memory and tracks its own on-screen block. Incoming tool status lines, peer messages, `[from MCP]` lines and streamed model tokens erase only the editor's screen block and redraw it below — your half-typed text is **never** erased or interleaved by background output (fixing the garbled `mind?t` echo symptom seen with stock readline prompt redraws). During inline token streaming the editor is hidden and re-drawn cleanly once `endStream` runs. `Ctrl+C` clears a non-empty draft; with an empty draft, Ctrl+C aborts a running model turn (or prints a hint to `/quit`).
 - **Text-only peers:** `@k185`, `@strata` and `/seat k185`/`strata` transports are plain text/Markdown — if images were attached when routing to a peer, TUI prints a clear note that images are not forwarded to peers and sends text only.
 
+## Default local chat room (shared with Kimi/others) and `node-tail` REPL backdoor
+
+Two ways to reach a running `starter.sh` brain **without CDP and without MCP**:
+
+### 1. Default local room — standard chat file protocol
+
+- **Default TUI seat is now `local`** (`/seat local` default, `/seat self` for a private direct turn not posted to the room, `/seat k185`, `/seat strata`).
+- **Room file:** `<AGENT_STATE_DIR>/room.chat.log` (default `<repo>/mcp/state/room.chat.log`, gitignored). Override with `LOCAL_ROOM_LOG` or `LOCAL_CHAT_LOG`; disable with `AGENT_LOCAL_ROOM=0` (or `options.localRoom: false`). It is registered automatically as a normal `chatlog` connection named **`local`** in `chat_connections` (so `read_peer` / `read_history` / `chat_peer` target `local` too). The empty log file is touched at boot so `tail -f` and `next` can open it immediately.
+- **Wire format:** exact standard local chat protocol (`chat` / `chat_s` style):
+  ```text
+  YYYY-MM-DD HH:MM:SS <seat>> message text
+  ```
+  Multi-line messages are written as multiple prefixed lines (each starts with `<timestamp> <seat>> `). This is the same append-only `flock` file protocol used by `../chat` and `chat_s`.
+- **How TUI turns flow when in default `/seat local`:**
+  1. Your typed message (including multiline draft) is posted into `room.chat.log` as `<operatorSeat>` (`PEER_CHAT_SEAT`, default `viktor`).
+  2. The local model runs its turn — you watch it stream live in TUI as usual.
+  3. Its final reply is appended into `room.chat.log` under `<agentSeat>` (`AGENT_SEAT`, default `agent`). So **the room file holds the complete in-between chat history** — any process tailing or polling that file sees both sides of the conversation and can join in.
+
+#### For Kimi or any other agent joining from outside (no CDP / no MCP)
+
+Self-contained helper scripts ship in `mcp/bin/` (mode `0755`, zero dependencies, same semantics as `chat_s/say` and `chat_s/next`). Log path resolution on all of them: `$CHAT_LOG` → `${AGENT_STATE_DIR}/room.chat.log` → `<repo>/mcp/state/room.chat.log`.
+
+- **Post as your seat:** `<repo>/mcp/bin/say kimi "hello @agent — what is your status?"`
+  - `flock`-locked append of `<YYYY-MM-DD HH:MM:SS> kimi> ...` lines (accepts stdin when text args omitted: `printf '...' | bin/say kimi`).
+  - Or plain shell append works too: `printf '%s kimi> %s\n' "$(date '+%F %T')" 'hello' >> <stateDir>/room.chat.log`.
+- **Listen in background and wake on completion:** `<repo>/mcp/bin/next kimi` (or `bin/next kimi --mention` to wake only on bursts containing `@kimi`).
+  - Skips your own `<me>>` lines (you don't get woken by your own posts), waits for `CHAT_SILENCE` seconds of burst quiet (`0.8s` default) so a multi-line burst wakes you **once**, prints new lines and exits `0`. For harnesses whose background tasks notify on exit: run `bin/next <me>` in background, reply with `bin/say <me>` on completion, and re-arm `bin/next <me>`.
+  - **Tip when waiting specifically for local agent replies:** run `bin/next kimi` (without `--mention`) — replies are posted by `agent>` (not addressed to `@kimi` by default), so plain `next kimi` wakes on agent replies whereas `--mention` would skip them unless the agent writes `@kimi` in its reply. (Tested and confirmed this exact semantics in tests.)
+- **Routing rules on external lines arriving in the local room** (so two models don't talk over each other forever; bursts coalesced for `AGENT_LOCAL_ROOM_BURST_MS`, default `900ms`):
+  - Contains `@agent` (or `@<agentSeat>` or `@mcp-brain`) → local agent runs a turn with prompt `[Local room message from <seat(s)>]\n<text>` and **posts its reply into the room log** as `<agentSeat>>` (as well as showing in TUI).
+  - Plain message from the operator seat (`viktor` default) without another agent's mention (`@kimi`, `@strata`, etc.) → local agent replies into room (e.g. if operator posts from another terminal's `say`).
+  - Anything else (e.g. Kimi leaving a note for Viktor with no `@agent`) → displayed in TUI (`[local:<seat>] ...`) and readable in room log/`read_peer`, **but model is not invoked** — Kimi and others can discuss without triggering local model turns.
+  - Lines from `<agentSeat>` itself never trigger the model, and `peers.sendStrata` advances the local connection's byte cursor past its own appends so own writes aren't echoed back as incoming events.
+- Paths are also shown in TUI startup banner and in MCP `brain_status` (`localRoom: { enabled, logPath, seat, agentSeat }`).
+
+### 2. Tail REPL backdoor via `node-tail` — real main-realm REPL
+
+A simple file-tail backdoor using Viktor's **`node-tail`** (`https://github.com/wentout/node-tail` — vendored into `mcp/vendor/node-tail.js` at his request because the upstream repo has no `package.json`).
+
+- **Vendored library note (honest provenance):** `mcp/vendor/node-tail.js` is `node-tail.js` from upstream `master` with **one documented fix** in `appenedListener`: upstream advanced the byte cursor with `me.from += str.length` (UTF-16 string length), which **drifts on UTF-8 multibyte text** (Cyrillic, emoji) and corrupts subsequent tail reads. Vendored version reads `Buffer` chunks (`encoding: null`) and advances `me.from` by exact bytes read. Our wrapper passes `path.relative(process.cwd(), absPath)` to `node-tail.connect` so `constructFullPath` resolves absolute paths outside `cwd` (e.g. custom temp `AGENT_STATE_DIR`) correctly. Verified in tests with Cyrillic + emoji commands in sequence.
+- **Files (both gitignored under `state/`):**
+  - **Input:** `<AGENT_STATE_DIR>/backdoor-repl.in.log` (override `TAIL_REPL_IN`) — append plain JavaScript, **one command per line**.
+  - **Output:** `<AGENT_STATE_DIR>/backdoor-repl.out.log` (override `TAIL_REPL_OUT`) — one JSON record appended per evaluated command via `node-tail` `connection.msg()`:
+    `{"seq":1,"at":"2027-01-01T00:00:00.000Z","ok":true,"result":"42","durationMs":2,"source":"6 * 7"}` (`result` is the `util.inspect` string from the main-realm evaluator; on error `ok` is `false` and an `error` string field is present).
+- **Runtime behavior:**
+  - Subscribed via `node-tail` `connect` + `connection.sub(..., { onAppending: true, watch: { interval: 250, persistent: true } })`, **starting at current EOF** on process start — a restart never re-executes old backdoor lines.
+  - Evaluates each line with `evalInMainRealm` in the **main V8 realm** (bindings `brain`, `peers`, `agent`, `mnemonica`, `mcpServer`, supports `await` and `return`), executed **sequentially on one queue** in arrival order (`seq` monotonically increasing). Async timeout default `30s`. Errors return `{ ok: false, error }` and do **not** kill the REPL — next lines keep running.
+  - TUI prints a compact `[tail-repl #seq]` result line so the operator sees backdoor evaluations transparently. `createApp` awaits watcher registration before printing the banner. `close()` unregisters `fs.unwatchFile` so `/quit` exits cleanly without lingering watch handles.
+- **How to use it from outside:**
+  - **Easiest one-shot CLI helper** (`mcp/bin/repl-tail` — executable Node script, zero external deps):
+    ```bash
+    <repo>/mcp/bin/repl-tail "brain.stats()"
+    <repo>/mcp/bin/repl-tail "await brain.executeTool('myTool', { n: 5 })"
+    # custom state dir:
+    AGENT_STATE_DIR=/custom/state <repo>/mcp/bin/repl-tail "peers.listConnections().map(c => c.name)"
+    ```
+    The helper records both last `seq` and output byte offset **before** sending (never skips an instant reply), appends the single command line via `node-tail` `msg()`, buffers partial JSON lines safely, and on matching `seq > minSeq` prints `result` to stdout with exit code `0` (or error to stderr with exit `1`; timeout exit `3`; backdoor missing exit `2`). Multi-line piped input is collapsed onto one statement line.
+  - **Or pure shell (`echo` / `tail` / `node-tail` directly):**
+    ```bash
+    echo 'brain.stats().toolsCount' >> <stateDir>/backdoor-repl.in.log
+    # a moment later:
+    tail -n 1 <stateDir>/backdoor-repl.out.log
+    ```
+- **Trust boundary for backdoor:** like `run_js` and `!`, commands execute in the main V8 realm with full local user privileges — anyone/process able to append to `backdoor-repl.in.log` can run arbitrary JS in this process. Files live inside `AGENT_STATE_DIR` (local machine); set filesystem permissions on `AGENT_STATE_DIR` accordingly or run with `AGENT_TAIL_REPL=0` if you don't want this backdoor active.
+
 ## Using the TUI (you on stdin)
 
 | Input | Action |
@@ -167,7 +239,7 @@ When stdin and stdout are a real TTY (interactive terminal like Guake/GNOME Term
 | `!1 + 2` or `!await brain.executeTool('foo', { n: 3 })` | Evaluate JS directly in main V8 realm — instant local REPL, **no model call**. |
 | `@k185 <text>` | Send directly to k185 on `chat_3` (no local model call). |
 | `@strata <text>` | Append directly to local Strata chat log (no local model call). |
-| `/seat k185` or `/seat strata` or `/seat self` | Change where **plain** messages go (`k185` / `strata` = straight to peer; `self` = local model), updating prompt label. |
+| `/seat local` or `/seat self` or `/seat k185` or `/seat strata` | Change where **plain** messages go: `local` (default — shared local room log `room.chat.log`, both user line and agent reply recorded there), `self` (direct local model turn, not posted to room log), `k185` / `strata` (straight to that peer), updating prompt label. |
 | `/tools` | List self-authored tools with versions, `uses`, `ok`/`err` counts and `activation`. |
 | `/types` | Print brain stats and detailed tool list JSON. |
 | `/mcp` | Print MCP endpoint URL, connected SSE client count and total exposed tool count. |
@@ -272,7 +344,7 @@ cd mcp
 npm test
 ```
 
-Verified on Node `v22.23.2`: **13 tests, 13 pass, 0 fail, 0 skipped** when a built sibling `mnemographica` checkout is present (`node --test`, **~1.8s TAP duration**, clean exit — all servers closed on ephemeral ports, no lingering timers, no Mnemographica stdout spam). If `mnemographica` build or vendor static files are absent, the 3D test **skips cleanly** (`12 pass, 1 skipped`) instead of failing. Coverage of the suites:
+Verified on Node `v22.23.2`: **16 tests, 16 pass, 0 fail, 0 skipped** when a built sibling `mnemographica` checkout is present (`node --test`, **~8.6s TAP duration**, clean exit — all servers/watchers closed cleanly so no lingering processes or timers; wall time includes real external `bin/next` watcher and 3 `repl-tail` Node child spawns plus burst coalescing sleeps). If `mnemographica` build or vendor static files are absent, the 3D test **skips cleanly** (`15 pass, 1 skipped`) instead of failing. Coverage of the suites:
 
 1. `test/brain.test.js` — promotion with passing `testSource`, pre-run schema rejection, failing `testSource` rejection preserving live version, version upgrade with usage preservation, `Note`/`Tool` dynamic methods on live and fresh hook-created instances, denied method names, prompt evolve/revert, restart replay persistence, `removeTool`, reserved names and change callbacks.
 2. `test/e2e-loop.test.js` — end-to-end agent turn against a loopback fake SSE model: `define_tool` (streamed in split argument chunks) → model sees `doubleIt` on step 2 → calls it → answers `'42 is the answer.'`; same runtime serves `dyn_doubleIt` via MCP and `repl`; `run_js` circular result serialization; model HTTP 500 error and non-stream JSON response paths; `MODEL_API_KEY` env fallback regression.
@@ -284,6 +356,7 @@ Verified on Node `v22.23.2`: **13 tests, 13 pass, 0 fail, 0 skipped** when a bui
 8. `test/tui-multiline-images.test.js` — `readClipboard` (X11 image→text fallback, Wayland `wl-paste`, headless error) and `loadImageFile`; TTY `Ctrl+J` and `Alt+Enter` newline insertion without premature turn submission; bracketed 3-line paste kept as single draft until Enter; `Ctrl+V` image clipboard → `[Image #1]` + saved PNG + multimodal `image_url` content block sent to model; `Ctrl+V` text fallback; `/image` attachment; `pruneOldImages(2)` keeping only most recent 2 image turns' `image_url` blocks.
 9. `test/agent-budgets.test.js` — proves no artificial 25-step cap by default (32 tool steps → 33 model steps complete cleanly to model's own final answer); identical-failure breaker stops repeated identical failing calls at configured threshold while still pushing matching `tool` results for every `tool_call` id; **varying-argument** failures do NOT trigger the breaker; explicit `maxSteps` budget is honored only when explicitly set.
 10. `test/peers-dynamic.test.js` — runtime `chat_connections` connects custom chat3 (fake authenticated HTTP room with byte-offset `after` and `x-next-offset`) and chatlog rooms live without restart, non-mutating `probe`, on-demand `read_peer history:true` backlog/tail investigation, `chat_peer` to arbitrary connection names (asserts `target.enum` removed), MCP `chat_connections`/`chat_peer`/`read_peer` access, live external log append polled into inbox by per-connection poller, removal returning `available` names, inline `token` never echoed in results nor persisted to `peers-config.json`, and non-secret config + tombstones restoring across fresh `createPeers` instances.
+11. `test/local-room-and-tail.test.js` — default local room: touched on boot, registered as `local` in chat connections, standard `YYYY-MM-DD HH:MM:SS seat> text` format on every line, non-mention external note does NOT trigger model, `@agent` line triggers model and writes `agent>` reply into room log, real external `bin/say` and `bin/next` child scripts work end-to-end (asserts `bin/next` skips own lines and wakes on incoming agent reply), external operator seat line replies. Tail backdoor: vendored `node-tail` `connect`/`msg` client appends plain JS commands including Cyrillic + emoji (verifies vendored byte-cursor fix produces intact results with no drift), `return` statement and `peers` binding evaluated in main realm, results appended as JSON lines via `msg()`, external `bin/repl-tail` child processes return exact results (`22`, then error case exits `1` with `boom-test`, then next command `6 * 7` still returns `42` proving REPL survives errors), and all run via async `spawn` (never blocking in-process app event loop). TUI default `local` seat posts user line and agent reply into shared room log with exactly one model call (no echo loop).
 
 **Additional manual verifications performed on 2027-01-01 (not part of offline `npm test`):**
 - Loaded `/3d/` in **headless Chromium** (offscreen, no desktop window) with SwiftShader WebGL: `<canvas>` rendered, **0 console/page errors**, `"4 types | 1 relationships (3D)"`, `Gen 1` ring and `SpecialTool` → `Tool` inheritance arrow visible in screenshot, panels styled via `host-shim.css`.

@@ -7,6 +7,7 @@ const { createMcpHttpServer } = require('./mcp-http');
 const { createTui } = require('./tui');
 const { evalInMainRealm } = require('./repl');
 const { createBrain3D } = require('./mnemographica-embed');
+const { createTailRepl } = require('./tail-repl');
 
 const BANNER_HELP = [
   'Commands:',
@@ -20,11 +21,11 @@ const BANNER_HELP = [
   '  /image <path>      attach an image file (PNG/JPEG/WebP/GIF) to send with your next message',
   '',
   'Typing keys (interactive terminal):',
-  '  Enter              submit whole message (including multi-line draft or pasted block)',
+  '  Enter              submit whole message (default /seat local posts into shared local room log and agent replies there too)',
   '  Ctrl+J / Alt+Enter insert newline into draft WITHOUT submitting (Shift+Enter where terminal supports)',
   '  Ctrl+V             paste image from clipboard (attaches [Image #N]) or paste text from clipboard',
   '  Multi-line paste   pasting text with newlines inserts lines into draft, never fires per-line turns',
-  '  /seat <self|k185|strata>  set where plain typed messages go (default: self = local agent model)',
+  '  /seat <local|self|k185|strata>  where plain messages go (default: local = shared local room file; self = direct private turn)',
   '  @k185 <text>       send directly to k185 on chat_3 (bypasses local model)',
   '  @strata <text>     send directly to local Strata room',
   '  !<js code>         evaluate JS in this process main V8 realm (REPL — bindings: brain, peers, agent, mnemonica, mcpServer)',
@@ -32,21 +33,34 @@ const BANNER_HELP = [
   '  /clear             clear conversation history (brain tools/notes stay intact)',
   '  /quit  or  /exit   close TUI, MCP server and peers and exit cleanly',
   '',
+  'External agents (no CDP/MCP needed): join local room with bin/say <seat> "text" and bin/next <seat> (or @agent in text for local agent);',
+  'real main-realm JS REPL tail backdoor via bin/repl-tail "<js>" or appending one JS line to backdoor-repl.in.log.',
+  '',
   'MCP for Kimi CLI (~/.kimi-code/mcp.json or /mcp-config):',
   '  { "mcpServers": { "reflexia-brain": { "url": "<MCP_URL>" } } }',
 ].join('\n');
 
 const BUILTIN_TOOL_NAMES = BUILTIN_SPECS.map(s => s.name);
 
+function escapeRegExp(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
 async function createApp(options = {}) {
   const stateDir = options.stateDir || process.env.AGENT_STATE_DIR || require('node:path').resolve(__dirname, '..', 'state');
   const events = []; // ring buffer for headless/test observers
 
+  const localRoomEnabled = options.localRoom !== false && process.env.AGENT_LOCAL_ROOM !== '0';
+  const localRoomLog = options.localRoomLog || process.env.LOCAL_ROOM_LOG || process.env.LOCAL_CHAT_LOG || require('node:path').join(stateDir, 'room.chat.log');
+  const agentRoomSeat = options.agentSeat || process.env.AGENT_SEAT || 'agent';
+  const roomBurstMs = Number(options.localRoomBurstMs || process.env.AGENT_LOCAL_ROOM_BURST_MS) > 0 ? Number(options.localRoomBurstMs || process.env.AGENT_LOCAL_ROOM_BURST_MS) : 900;
+
   let tui = null;
   let mcpServer = null;
   let peers = null;
-  let defaultSeat = 'self';
+  let defaultSeat = localRoomEnabled ? 'local' : 'self';
   let streamOpen = false; // true while inline model tokens are open on current terminal line
+  let appClosing = false;
+  let roomQueue = [];
+  let roomFlushTimer = null;
 
   function closeOpenStream() {
     if (streamOpen) {
@@ -114,12 +128,58 @@ async function createApp(options = {}) {
     chat3TokenFile: options.chat3TokenFile,
     chatSeat: options.chatSeat,
     onLine: (m) => {
-      const line = '[' + (m.source === 'strata' ? 'strata' : 'chat_3') + ':' + m.seat + '] ' + String(m.text).slice(0, 600);
+      const connLabel = m.connection || (m.source === 'strata' ? 'strata' : 'chat_3');
+      const line = '[' + connLabel + ':' + m.seat + '] ' + String(m.text).slice(0, 600);
       if (tui) tui.peer(line, m.source === 'strata' ? 'strata' : 'chat3');
-      events.push({ kind: 'peer-line', source: m.source, seat: m.seat, text: m.text });
+      events.push({ kind: 'peer-line', source: m.source, connection: connLabel, seat: m.seat, text: m.text });
+      if (localRoomEnabled && connLabel === 'local' && m.seat !== agentRoomSeat && !appClosing) enqueueLocalRoomLine(m);
     },
     onError: (msg) => { if (tui) tui.error('[peer] ' + msg); },
   });
+
+  if (localRoomEnabled && typeof peers.upsertConnection === 'function') {
+    try {
+      require('node:fs').mkdirSync(require('node:path').dirname(localRoomLog), { recursive: true });
+      const roomFd = require('node:fs').openSync(localRoomLog, 'a'); // touch room log so external tail -f / next can open immediately
+      require('node:fs').closeSync(roomFd);
+      await peers.upsertConnection({
+        name: 'local', type: 'chatlog', path: localRoomLog, seat: '',
+        pollMs: Number(options.localRoomPollMs || process.env.AGENT_LOCAL_ROOM_POLL_MS) > 0 ? Number(options.localRoomPollMs || process.env.AGENT_LOCAL_ROOM_POLL_MS) : 700,
+        probe: false,
+      });
+    } catch (e) { if (tui) tui.error('local room init failed: ' + e.message); }
+  }
+
+  function enqueueLocalRoomLine(m) {
+    roomQueue.push({ seat: String(m.seat || 'peer'), text: String(m.text || '') });
+    if (roomFlushTimer) clearTimeout(roomFlushTimer);
+    roomFlushTimer = setTimeout(() => { roomFlushTimer = null; flushLocalRoomQueue().catch(() => {}); }, roomBurstMs);
+    if (roomFlushTimer.unref) roomFlushTimer.unref();
+  }
+
+  async function flushLocalRoomQueue() {
+    const batch = roomQueue;
+    roomQueue = [];
+    if (appClosing || !batch.length) return;
+    const combined = batch.map(b => b.text).join('\n');
+    const agentMentionRe = new RegExp('@(?:' + escapeRegExp(agentRoomSeat) + '|agent|mcp-brain)\\b', 'i');
+    const mentionedAgent = agentMentionRe.test(combined);
+    const mentionsOtherOnly = !mentionedAgent && /@(kimi|k185|kimi185|strata|claude)\b/i.test(combined);
+    const fromOperator = batch.some(b => b.seat === chatPeerLabel());
+    // Routing keeps two models from talking over each other (like chat_s):
+    // @agent (or agentSeat) always replies; plain lines from operator seat reply unless addressed to someone else.
+    const shouldTrigger = mentionedAgent || (fromOperator && !mentionsOtherOnly);
+    if (!shouldTrigger) return;
+    const seats = Array.from(new Set(batch.map(b => b.seat))).join(', ');
+    try {
+      const r = await runUserText('[Local room message from ' + seats + ']\n' + combined, false);
+      if (r && r.replyText) {
+        try { peers.sendStrata(r.replyText, agentRoomSeat, 'local'); } catch (_) {}
+      }
+    } catch (e) {
+      if (tui && !appClosing) tui.error('local room turn error: ' + String(e.message || e));
+    }
+  }
 
   const agent = options.agentLoop || createAgentLoop({
     brain, modelClient, peers, stateDir,
@@ -194,6 +254,8 @@ async function createApp(options = {}) {
           model: { url: modelClient.url, model: modelClient.model },
           mcp: mcpServer ? { url: mcpServer.url, sseClients: mcpServer.sseClientCount } : null,
           brain3d: mcpServer ? { url: mcpServer.url.replace(/\/mcp$/, '/3d/'), available: brain3d.isAvailable(), meta: brain3d.meta() } : null,
+          localRoom: { enabled: localRoomEnabled, logPath: localRoomLog, seat: chatPeerLabel(), agentSeat: agentRoomSeat },
+          tailRepl: tailRepl ? { enabled: true, inputPath: tailRepl.inputPath, outputPath: tailRepl.outputPath } : { enabled: false },
         };
       default:
         if (brain.hasMcpDynamic(name)) return brain.executeTool(String(name).slice(4), args);
@@ -218,11 +280,49 @@ async function createApp(options = {}) {
   });
   await mcpServer.start();
 
-  async function closeAll() {
-    brain3d.close();
-    if (tui) tui.close();
-    peers.close();
-    await mcpServer.close();
+  // Real main-realm REPL tail backdoor via node-tail (no CDP / no MCP gate needed):
+  const tailReplEnabled = options.tailRepl !== false && process.env.AGENT_TAIL_REPL !== '0';
+  const tailRepl = tailReplEnabled ? createTailRepl({
+    stateDir,
+    inputPath: options.tailReplIn || process.env.TAIL_REPL_IN,
+    outputPath: options.tailReplOut || process.env.TAIL_REPL_OUT,
+    watchMs: options.tailReplWatchMs,
+    timeoutMs: options.tailReplTimeoutMs,
+    bindings: { brain, peers, agent, mnemonica: brain.mnemonica, mcpServer },
+    onResult: (rec) => {
+      events.push({ kind: 'tail-repl-result', seq: rec.seq, ok: rec.ok, source: String(rec.source || '').slice(0, 120) });
+      if (tui && !appClosing) {
+        const preview = rec.ok
+          ? String(rec.result || '').replace(/\s+/g, ' ').slice(0, 150)
+          : 'ERR ' + String(rec.error || '').split('\n')[0].slice(0, 150);
+        tui.info('[tail-repl #' + rec.seq + '] ' + preview);
+      }
+    },
+  }) : null;
+  if (tailRepl) {
+    // Wait for node-tail watcher registration so banner only announces ready backdoor once watching is active:
+    let readyTimer = null;
+    try {
+      await Promise.race([
+        tailRepl.ready,
+        new Promise(resolve => { readyTimer = setTimeout(resolve, 2000); }),
+      ]);
+    } finally { if (readyTimer) clearTimeout(readyTimer); }
+  }
+
+  let closePromise = null;
+  function closeAll() {
+    if (closePromise) return closePromise;
+    appClosing = true;
+    closePromise = (async () => {
+      if (roomFlushTimer) { clearTimeout(roomFlushTimer); roomFlushTimer = null; }
+      if (tailRepl) tailRepl.close();
+      brain3d.close();
+      if (tui) tui.close();
+      peers.close();
+      await mcpServer.close();
+    })();
+    return closePromise;
   }
 
   if (!options.headless) {
@@ -308,10 +408,13 @@ async function createApp(options = {}) {
           }
           if (cmd === 'seat') {
             const s = parts[1];
-            if (!['self', 'k185', 'strata'].includes(s)) { tui.error('Usage: /seat self | k185 | strata'); return; }
+            if (!['local', 'self', 'k185', 'strata'].includes(s)) { tui.error('Usage: /seat local | self | k185 | strata'); return; }
             defaultSeat = s;
             tui.setPrompt(s + '> ');
-            tui.info('Default input seat is now ' + s + (s !== 'self' ? ' (messages go straight to that peer, local model not called)' : ''));
+            const note = s === 'local'
+              ? ' (plain lines post into local room log ' + localRoomLog + ' as ' + chatPeerLabel() + ' and local agent replies into room as ' + agentRoomSeat + ')'
+              : (s === 'self' ? ' (direct local model turn — not posted into room log)' : ' (messages go straight to that peer, local model not called)');
+            tui.info('Default input seat is now ' + s + note);
             return;
           }
           if (cmd === 'stop') { const r = agent.stop(); tui.info('Abort requested (' + r.stopping + ')'); return; }
@@ -354,8 +457,20 @@ async function createApp(options = {}) {
           return;
         }
 
-        // Default: local agent model turn (TTY editor echoes submitted block into scrollback; piped mode prints for transcript clarity):
+        // Default (when /seat local): post into shared local room log and run local agent whose reply also lands in room log:
         if (!tui || !tui.isTty) tui.user('you> ' + (hasImages ? '[' + images.length + ' image(s)] ' : '') + text);
+        if (defaultSeat === 'local' && localRoomEnabled) {
+          try { peers.sendStrata(text, chatPeerLabel(), 'local'); } catch (e) { tui.error('local room post failed: ' + e.message); }
+          try {
+            const r = await runUserText(text, false, hasImages ? images : []);
+            if (r && r.replyText) {
+              try { peers.sendStrata(r.replyText, agentRoomSeat, 'local'); } catch (_) {}
+            }
+          } catch (e) { tui.error('turn error: ' + e.message); }
+          return;
+        }
+
+        // Direct local model turn (/seat self — not posted to room log):
         try { await runUserText(text, false, hasImages ? images : []); }
         catch (e) { tui.error('turn error: ' + e.message); }
       },
@@ -375,11 +490,14 @@ async function createApp(options = {}) {
     tui.info('Model: ' + modelClient.model + ' @ ' + modelClient.url + ' (key set: ' + hasModelApiKey(modelOpts) + ')');
     tui.info('MCP for Kimi: ' + mcpServer.url + ' · CDP inspector: --inspect flag (default ws://127.0.0.1:9229) · Brain: ' + JSON.stringify(brain.stats()));
     tui.info('Mnemographica 3D graph: ' + mcpServer.url.replace(/\/mcp$/, '/3d/') + (brain3d.isAvailable() ? ' (type /3d open to open browser)' : ' (unavailable: set MNEMOGRAPHICA_PATH)'));
+    if (localRoomEnabled) tui.info('Local room log: ' + localRoomLog + ' (default seat: ' + chatPeerLabel() + ', agent seat: ' + agentRoomSeat + ' — others can join via bin/say and bin/next)');
+    if (tailRepl) tui.info('Tail REPL backdoor (node-tail, main realm): append JS to ' + tailRepl.inputPath + ' -> JSON results in ' + tailRepl.outputPath);
     tui.info('Type /help for commands, @k185/@strata to message peers, !code for live JS REPL.');
   }
 
   const appApi = {
-    brain, agent, peers, modelClient, mcpServer, brain3d,
+    brain, agent, peers, modelClient, mcpServer, brain3d, tailRepl,
+    localRoom: { enabled: localRoomEnabled, logPath: localRoomLog, agentSeat: agentRoomSeat, get seat() { return chatPeerLabel(); } },
     events,
     get tui() { return tui; },
     repl: doRepl,

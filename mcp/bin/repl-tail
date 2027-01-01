@@ -1,0 +1,77 @@
+#!/usr/bin/env node
+'use strict';
+// repl-tail '<js code>' (or pipe code via stdin) — one-shot main-realm JS evaluation through the running mcp
+// process's node-tail REPL backdoor (no CDP, no MCP). Appends one JS command line to backdoor-repl.in.log via
+// node-tail `connection.msg` and prints the matching `seq` result record from backdoor-repl.out.log to stdout.
+const fs = require('node:fs');
+const path = require('node:path');
+const nodeTail = require('../vendor/node-tail.js');
+
+const mcpDir = path.resolve(__dirname, '..');
+const stateDir = process.env.AGENT_STATE_DIR || path.join(mcpDir, 'state');
+const inPath = process.env.TAIL_REPL_IN || path.join(stateDir, 'backdoor-repl.in.log');
+const outPath = process.env.TAIL_REPL_OUT || path.join(stateDir, 'backdoor-repl.out.log');
+const timeoutMs = Number(process.env.TAIL_REPL_TIMEOUT_MS) > 0 ? Number(process.env.TAIL_REPL_TIMEOUT_MS) : 40000;
+
+function lastSeqInOutFile() {
+  if (!fs.existsSync(outPath)) return 0;
+  const text = fs.readFileSync(outPath, 'utf8');
+  const lines = text.split('\n').filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try { const r = JSON.parse(lines[i]); if (typeof r.seq === 'number') return r.seq; } catch (_) {}
+  }
+  return 0;
+}
+
+(async () => {
+  const rawInput = process.argv.slice(2).join(' ') || fs.readFileSync(0, 'utf8');
+  // Backdoor input file is one JS command per line: collapse multi-line input safely onto one statement line.
+  const code = rawInput.replace(/\r\n?/g, '\n').split('\n').map(l => l.trim()).filter(Boolean).join(' ');
+  if (!code) {
+    process.stderr.write('Usage: repl-tail "<js code>"  (or pipe JS via stdin)\n');
+    process.exit(2);
+  }
+  if (!fs.existsSync(inPath) || !fs.existsSync(outPath)) {
+    process.stderr.write('Backdoor files not found at ' + inPath + ' — is starter.sh (or main.sh) running with tail backdoor enabled?\n');
+    process.exit(2);
+  }
+
+  const minSeq = lastSeqInOutFile();
+  const startPos = fs.statSync(outPath).size; // record output size BEFORE send so an instant reply is never skipped
+  const conn = await new Promise((resolve, reject) => {
+    const rel = path.relative(process.cwd(), inPath);
+    nodeTail.connect(rel, (err, c) => err ? reject(err) : resolve(c));
+  });
+  await new Promise(resolve => conn.msg(code, () => resolve()));
+
+  const deadline = Date.now() + timeoutMs;
+  let pos = startPos;
+  let carry = '';
+  while (Date.now() < deadline) {
+    const size = fs.statSync(outPath).size;
+    if (size > pos) {
+      const fd = fs.openSync(outPath, 'r');
+      try {
+        const buf = Buffer.alloc(size - pos);
+        fs.readSync(fd, buf, 0, buf.length, pos);
+        pos += buf.length;
+        const parts = (carry + buf.toString('utf8')).split('\n');
+        carry = parts.pop() || '';
+        for (const line of parts) {
+          if (!line.trim()) continue;
+          try {
+            const rec = JSON.parse(line);
+            if (typeof rec.seq === 'number' && rec.seq > minSeq) {
+              if (rec.ok) { process.stdout.write(String(rec.result) + '\n'); process.exit(0); }
+              process.stderr.write('REPL error: ' + String(rec.error || 'unknown') + '\n');
+              process.exit(1);
+            }
+          } catch (_) {}
+        }
+      } finally { fs.closeSync(fd); }
+    }
+    await new Promise(r => setTimeout(r, 80));
+  }
+  process.stderr.write('Timed out waiting for backdoor REPL result after ' + timeoutMs + 'ms (is tail backdoor running?)\n');
+  process.exit(3);
+})().catch(e => { process.stderr.write('repl-tail failed: ' + (e && e.stack || e) + '\n'); process.exit(1); });

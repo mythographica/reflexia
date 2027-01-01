@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# next <me> [--mention]  — block until someone else posts to the local room, print the new lines, EXIT.
+# For agents whose background tasks notify on completion: run in background, get woken on exit, reply with say, re-run.
+# Burst coalescing: once the log grows, wait for CHAT_SILENCE seconds (default 0.8s) of quiet so a burst wakes once.
+# --mention: only exit on bursts containing "@<me>"; other chatter advances offset silently.
+set -uo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+LOG="${CHAT_LOG:-${AGENT_STATE_DIR:-$DIR/../state}/room.chat.log}"
+me="${1:?usage: next <me> [--mention]}"
+shift
+mention=0
+for arg in "$@"; do
+  [ "$arg" = "--mention" ] && mention=1
+done
+touch "$LOG"
+
+offset=$(stat -c %s "$LOG")
+while :; do
+  size=$(stat -c %s "$LOG")
+  if [ "$size" -gt "$offset" ]; then
+    prev=-1
+    while :; do
+      sleep "${CHAT_SILENCE:-0.8}"
+      cur=$(stat -c %s "$LOG")
+      [ "$cur" = "$prev" ] && break
+      prev=$cur
+    done
+    new=$(tail -c +"$((offset + 1))" "$LOG" | grep -v -E "^([0-9]{4}-[0-9]{2}-[0-9]{2} )?[0-9:]{8} $me> " || true)
+    offset=$(stat -c %s "$LOG")
+    if [ -n "$new" ]; then
+      if [ "$mention" = 0 ] || printf '%s\n' "$new" | grep -q "@$me"; then
+        printf '%s\n' "$new"
+        exit 0
+      fi
+    fi
+  fi
+  sleep 0.5
+done
