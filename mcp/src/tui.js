@@ -19,6 +19,35 @@ function hmsNow(d = new Date()) {
   return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
+// Reads tail of a standard `YYYY-MM-DD HH:MM:SS seat> text` room log and groups adjacent lines of one message
+// (same seat + same second timestamp, produced by multi-line posts) back into single entries with original ts:
+function readRecentRoomMessages(logPath, maxMessages = 20) {
+  try {
+    if (!logPath || !fs.existsSync(logPath)) return [];
+    const stat = fs.statSync(logPath);
+    if (!stat.size) return [];
+    const start = Math.max(0, stat.size - 65536);
+    const fd = fs.openSync(logPath, 'r');
+    const buf = Buffer.alloc(stat.size - start);
+    try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
+    const lines = buf.toString('utf8').split('\n');
+    if (start > 0 && lines.length) lines.shift();
+    const re = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) ([^ >]+)> (.*)$/;
+    const msgs = [];
+    for (const raw of lines) {
+      if (!raw) continue;
+      const m = raw.match(re);
+      if (!m) continue;
+      const last = msgs[msgs.length - 1];
+      if (last && last.seat === m[3] && last.hms === m[2] && last.date === m[1]) last.text += '\n' + m[4];
+      else msgs.push({ date: m[1], hms: m[2], seat: m[3], text: m[4] });
+    }
+    return msgs.slice(-Math.max(1, maxMessages)).map(m => ({ seat: m.seat, text: m.seat + '> ' + m.text, ts: m.hms }));
+  } catch (_) {
+    return [];
+  }
+}
+
 /**
  * Pure Node stdio TUI — two paths:
  * - Non-TTY (piped input / scripts / tests): plain line-by-line readline, one message per line.
@@ -88,6 +117,7 @@ function createTui(options = {}) {
       info: writePlain, user: writePlain, model: writePlain, tool: writePlain,
       peer: writePlain, error: writePlain,
       setPrompt(p) { if (rl) rl.setPrompt(p); },
+      seedChat() { return { ok: true, seeded: 0 }; },
       beginStream(prefixLabel) { if (prefixLabel && !closed) output.write(prefixLabel); },
       streamToken(text) { if (!closed) output.write(text); },
       endStream() { if (!closed) output.write('\n'); },
@@ -822,6 +852,16 @@ function createTui(options = {}) {
       redrawNow();
       return { ok: true, label, path: res.image.path, bytes: res.image.bytes };
     },
+    seedChat(entries) {
+      if (!Array.isArray(entries) || closed) return { ok: false, seeded: 0 };
+      for (const e of entries) {
+        if (!e || !e.text) continue;
+        chatEntries.push({ text: String(e.text), color: e.color || 'green', ts: e.ts || hmsNow() });
+      }
+      if (chatEntries.length > 400) chatEntries.splice(0, chatEntries.length - 400);
+      redrawNow();
+      return { ok: true, seeded: entries.length };
+    },
     get pendingImages() { return pendingImages.slice(); },
     get draftLines() { return lines.slice(); },
     get chatLines() { return chatEntries.map(e => e.text); },
@@ -831,4 +871,4 @@ function createTui(options = {}) {
   };
 }
 
-module.exports = { createTui };
+module.exports = { createTui, readRecentRoomMessages };

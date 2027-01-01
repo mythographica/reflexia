@@ -681,6 +681,18 @@ async function createApp(options = {}) {
   function chatPeerLabel() { return options.chatSeat || process.env.PEER_CHAT_SEAT || 'viktor'; }
 
   if (tui) {
+    // Seed chat pane from recent room log on TTY boot so restarted TUI shows current session's latest messages
+    // (not an empty chat pane) with their real timestamps; model context already reloads from history files:
+    if (tui.isTty && options.seedRoomOnBoot !== false && localRoomEnabled && typeof tui.seedChat === 'function') {
+      const { readRecentRoomMessages } = require('./tui');
+      const opSeat = chatPeerLabel();
+      const seed = readRecentRoomMessages(localRoomLog, 20).map(e => ({
+        text: e.text,
+        ts: e.ts,
+        color: e.seat === agentRoomSeat ? 'green' : (e.seat === opSeat || e.seat === 'viktor' || e.seat === 'you' ? 'cyan' : 'blue'),
+      }));
+      if (seed.length) tui.seedChat(seed);
+    }
     tui.info('Reflexia stdio brain + TUI started (pure Node main loop).');
     tui.info('Model: ' + modelClient.model + ' @ ' + modelClient.url + ' (key set: ' + hasModelApiKey(modelOpts) + ')');
     tui.info('MCP for Kimi: ' + mcpServer.url + ' · CDP inspector: --inspect flag (default ws://127.0.0.1:9229) · Brain: ' + JSON.stringify(brain.stats()));

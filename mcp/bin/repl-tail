@@ -61,7 +61,9 @@ function lastSeqInOutFile() {
           if (!line.trim()) continue;
           try {
             const rec = JSON.parse(line);
-            if (typeof rec.seq === 'number' && rec.seq > minSeq) {
+            // Match by seq > minSeq normally, OR by source prefix when target process restarted (seq counter resets to 1):
+            const sameSource = typeof rec.source === 'string' && rec.source.length > 0 && code.startsWith(rec.source.slice(0, 80));
+            if (typeof rec.seq === 'number' && (rec.seq > minSeq || (rec.seq <= minSeq && sameSource))) {
               if (rec.ok) { process.stdout.write(String(rec.result) + '\n'); process.exit(0); }
               process.stderr.write('REPL error: ' + String(rec.error || 'unknown') + '\n');
               process.exit(1);

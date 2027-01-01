@@ -274,3 +274,43 @@ test('TUI facade is live-swappable from inside a running app via ui.replace (dec
   assert.equal(app.tui.closed, false);
   delete globalThis.__decoratedMsgs;
 });
+
+
+test('TTY boot seeds chat pane with latest room log messages (original timestamps), and live factory reload via facade keeps chat working', async (t) => {
+  const term = createFixedScreen(36, 110);
+  const input = makeTtyInput();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reflexia-seed-'));
+  const roomLog = path.join(dir, 'room.chat.log');
+  fs.writeFileSync(roomLog, [
+    '2027-01-02 02:30:00 viktor> earlier question from operator',
+    '2027-01-02 02:30:05 strata> First line of old reply.',
+    '2027-01-02 02:30:05 strata> Second line of same old reply.',
+    '2027-01-02 02:31:12 kimi> @strata note from peer',
+    '',
+  ].join('\n'), 'utf8');
+
+  const app = await createApp({
+    headless: false, input, output: term.stream,
+    exitOnQuit: false, mcpPort: 0, stateDir: dir, localRoomLog: roomLog, localRoom: true,
+    localRoomPollMs: 60000, tailRepl: false, brain3dRefreshIntervalMs: 600000,
+    modelClient: { url: 'mock://seed', model: 'm', complete: async () => ({ content: 'Fresh live reply after swap.', toolCalls: [], finishReason: 'stop' }) },
+    apiKey: 'k',
+  });
+  t.after(async () => { input.end(); await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+  const joined = app.tui.chatLines.join('\n');
+  assert.ok(joined.includes('viktor> earlier question from operator'), 'pre-boot operator line seeded into chat pane');
+  assert.ok(joined.includes('strata> First line of old reply.\nstrata> Second line of same old reply.') || joined.includes('First line of old reply.\nSecond line of same old reply'), 'adjacent same-second lines grouped into one multi-line message');
+
+  // Live hot-apply via facade: clear cached tui module and swap to freshly loaded factory without restart:
+  const r = await app.repl("ui.replace((ctx) => { const req = require('module').createRequire(process.cwd() + '/main.sh'); const p = req.resolve('./src/tui.js'); delete req.cache[p]; const m = req('./src/tui.js'); const entries = m.readRecentRoomMessages(" + JSON.stringify(roomLog) + ", 20).map(e => ({ text: e.text, ts: e.ts, color: e.seat === 'agent' ? 'green' : 'cyan' })); const nt = m.createTui(Object.assign({}, ctx.options, { clearScreenOnStart: false })); nt.seedChat(entries); return nt; }); return 'hot-facade-swapped';");
+  assert.equal(r.ok, true, 'hot facade factory replace ok: ' + JSON.stringify(r));
+  assert.equal(app.tui.closed, false, 'new front-end open after live swap');
+  assert.ok(app.tui.chatLines.join('\n').includes('First line of old reply.'), 'seeded messages present after live hot swap');
+  const reqCheck = await app.repl('return typeof require.resolve + "/" + typeof require.cache;');
+  assert.ok(reqCheck.ok && reqCheck.result.includes('function'), 'REPL vm provides real require with .resolve/.cache: ' + reqCheck.result);
+
+  // Keyboard input after live front-end swap still submits to brain:
+  input.write('ping after swap\r');
+  await waitFor(() => app.tui.chatLines.some(l => l.includes('Fresh live reply after swap.')), 5000, 'model reply received via swapped front-end');
+});

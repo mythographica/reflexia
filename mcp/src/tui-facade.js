@@ -3,7 +3,7 @@ const { createTui } = require('./tui');
 
 const METHODS = [
   'writeLine', 'writeRawLine', 'info', 'user', 'model', 'tool', 'peer', 'error',
-  'setPrompt', 'beginStream', 'streamToken', 'endStream', 'attachImageFile', 'toggleTimestamps', 'close',
+  'setPrompt', 'beginStream', 'streamToken', 'endStream', 'attachImageFile', 'toggleTimestamps', 'seedChat', 'close',
 ];
 const GETTERS = [
   'isTty', 'closed', 'timestamps', 'cutBuffer', 'pendingImages',

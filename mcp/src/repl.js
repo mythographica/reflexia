@@ -10,7 +10,9 @@ async function evalInMainRealm(code, ctxBindings = {}, timeoutMs = 10000, maxCha
   const src = String(code || '').trim();
   if (!src) return { ok: false, error: 'Empty JS input' };
   const t0 = Date.now();
-  const keys = Object.keys(ctxBindings).filter(k => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k));
+  // Ensure real Node require (with .resolve and .cache) is bound inside vm.runInThisContext even when no global require:
+  const effectiveBindings = (ctxBindings && typeof ctxBindings.require === 'function') ? ctxBindings : Object.assign({ require }, ctxBindings);
+  const keys = Object.keys(effectiveBindings).filter(k => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k));
 
   function makeWrapper(bodyExpr) {
     return '(async function(' + keys.join(', ') + ') {\n' + bodyExpr + '\n})';
@@ -32,7 +34,7 @@ async function evalInMainRealm(code, ctxBindings = {}, timeoutMs = 10000, maxCha
     timer = setTimeout(() => rej(new Error('Async evaluation timed out after ' + timeoutMs + 'ms')), timeoutMs);
   });
   try {
-    const args = keys.map(k => ctxBindings[k]);
+    const args = keys.map(k => effectiveBindings[k]);
     const result = await Promise.race([Promise.resolve(fn(...args)), timeoutP]);
     clearTimeout(timer);
     let text = result === undefined ? 'undefined' : util.inspect(result, { depth: 4, maxArrayLength: 80, breakLength: 120 });
