@@ -19,6 +19,7 @@ Environment used for verification:
 | Recovered k185 runtime modules | `(cd experiments/k185-modules && npm test)` | **6 passed, 0 failed** — including running k185's own `k185DeepScan` mailbox code end-to-end outside her worker (pending `send` with derived `signals.question`, empty-text rejection by `preCreation`, `reply` marking parent `answered` with `parentMsgId` and `replyText` set) |
 | Ontologia (Astra) | `(cd experiments/ontologia && npm test)` | **15 tests, 15 pass, 0 fail** |
 | Wonder 01 (Astra, TS) | `node --test experiments/wonder-01/wonder.test.ts` | **8 tests, 8 pass, 0 fail** |
+| `mcp/` stdio TUI + MCP self-augmenting brain | `(cd mcp && npm test)` | `exit=0` — **7 tests, 7 pass, 0 fail, 0 skipped**, total wall time **~0.92s** (offline loopback fake SSE model + real child `node --inspect=0 ./main.sh` spawn/health/quit test; zero external model calls) |
 | Monitor pack + server smoke | `node pack_bundle.js /path/to/mnemographica` then run bundled `serve.js` | Bundle built cleanly (4.6 MB `node_modules`); `/meta.json` **HTTP 200** (`nodes:2, links:1`), `/` **HTTP 200**, `/host-shim.css` **HTTP 200**; second pack after schema fix had **zero schema/error warnings** in logs |
 | Secret scan | `node scripts/check-secrets.mjs` | Zero findings (see §5) |
 
@@ -111,7 +112,20 @@ When Viktor asked why k185 had promised Astra's HTTP mailbox (`POST /astra/messa
 2. **Orphaned `docker exec` children:** `systemctl stop` killed host `docker exec` client but left Node `serve.js` process running inside `k185-body` holding port `18580` → new instances failed to bind → rapid retries. Fixed with `ExecStartPre`/`ExecStopPost` `docker exec -u root ... pkill -f` guards on services. (`docker exec --init` was not supported by server Docker version — do not use it there.)
 3. **Tunnel provider lessons:** rapid restarts triggered Cloudflare quick-tunnel HTTP 429 rate limit on server IP; decoupled tunnel service from web restarts (`After=` without `Requires=` on web). Free `localhost.run` delivered `*.app.lhr.life` URLs but throttled static JS to ~4–6 KB/s (669 KB `three.min.js` never finished loading in Chrome — `domcontentloaded` and `networkidle` both timed out while tiny `/meta.json` returned 200; also Python `urllib` default User-Agent got 403 while `curl` got 200). Switched to Pinggy SSH (`-p 443`, no `-N` so banner URL printed) at ~0.5–2 MB/s, with auto-reconnect on ~60-min free expiry and `CURRENT-URL.txt` written only after verified HTTP 200 curl probe.
 
-## 7. Summary of what is verified vs unproven today
+## 7. Engineering lessons from building `mcp/` (Promise executor TDZ, uncaught handle leaks and shared realm MCP)
+
+Three real bugs were caught by the `mcp/` offline tests during implementation — recorded because all three are classic Node traps for self-augmenting runtimes that evaluate code in the main V8 thread:
+
+1. **Assigning a property on a `const` Promise inside its own executor is TDZ:**
+   `const timeoutP = new Promise((_, rej) => { timeoutP.timer = setTimeout(...) })` runs the executor *synchronously* before `timeoutP` is initialized. It threw `ReferenceError: Cannot access 'timeoutP' before initialization`, silently rejected every tool run (including `testSource` promotion self-tests), and **leaked the 20s timer** that had already been created. Fix: keep a plain `let timer = null` variable in the outer closure and `clearTimeout(timer)` in a single `finally` around `Promise.race`.
+2. **Early `return` before `const timer` initialization breaks later cleanup callbacks:**
+   in `src/model.js` non-200 HTTP responses returned from the response callback before `const totalTimer` and `const onAbort` were declared; when the body `'end'` event later called `cleanup()`, it hit TDZ on `totalTimer` (surfaced as an `uncaughtException` inside the test). Consolidating all completions (non-200, socket timeout, stream error, abort, SSE and JSON `end`) through **one outer `finish(err)`** owning `clearTimeout`, signal listener removal and `req.destroy` eliminated the whole class of partial-scope cleanup bugs. Also watch argument arity: `cleanup(reject, new Error(...))` into a 1-arg `cleanup(err)` rejects the caller with a **function object** instead of an `Error`.
+3. **Losing `Promise.race` timers keep test runners alive after tests pass:**
+   `Promise.race([once(child, 'exit'), sleep(8000)])` resolved in ~109ms when the child exited cleanly, but the uncleared 8s timer kept the test runner child process alive — making a suite of sub-second tests report `duration_ms: 8156` while still exiting `0`. Always clear timeout timers in `.finally` / `finally` after `Promise.race` (and close parent-held `child.stdin`).
+
+Architecture note for `mcp/`: running the TUI on **process stdio** and MCP on **loopback HTTP in the same Node process** (rather than stdio MCP) lets an external Kimi CLI session (`mcp.json` URL entry, live-watched by Kimi CLI) share the exact same V8 realm, Mnemonica brain and tool set as the human at the terminal — with SSE `notifications/tools/list_changed` emitted whenever a self-authored tool is promoted or removed. Live local `mcp` tests deliberately verify plumbing and loop mechanics with a scripted loopback SSE model (split `tool_calls` argument chunks across SSE frames verified assembling correctly), not live model behavior.
+
+## 8. Summary of what is verified vs unproven today
 
 **Strong evidence (automated tests passing + live smoke tests above):**
 - Mnemonica async constructors + `postCreation`-after-resolve + `preCreation` AOP mutation/gating work as documented and used in `ThinkingNeuron` prototypes (7 tests).

@@ -1,0 +1,355 @@
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const https = require('node:https');
+const { exec } = require('node:child_process');
+const { parseToolArgs } = require('./model');
+const { evalInMainRealm } = require('./repl');
+
+function httpGetText(urlStr, timeoutMs = 15000, maxBytes = 200000) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    if (!['http:', 'https:'].includes(u.protocol)) { reject(new Error('Only http/https URLs allowed')); return; }
+    const lib = u.protocol === 'http:' ? http : https;
+    const req = lib.get(u, { timeout: timeoutMs, headers: { 'User-Agent': 'reflexia-stdio-agent/0.1' } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        httpGetText(new URL(res.headers.location, urlStr).toString(), timeoutMs, maxBytes).then(resolve, reject);
+        return;
+      }
+      const chunks = [];
+      let n = 0;
+      res.on('data', c => { chunks.push(c); n += c.length; if (n > maxBytes) { res.destroy(); } });
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve({ status: res.statusCode, text: text.slice(0, maxBytes) });
+      });
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('HTTP GET timed out')));
+    req.on('error', reject);
+  });
+}
+
+function shExec(command, timeoutSeconds = 30, maxChars = 12000) {
+  return new Promise((resolve) => {
+    const timeoutMs = Math.max(1, Math.min(Number(timeoutSeconds) || 30, 180)) * 1000;
+    exec(command, { shell: '/bin/sh', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' }, (err, stdout, stderr) => {
+      const code = err && typeof err.code === 'number' ? err.code : (err ? 1 : 0);
+      resolve({
+        ok: !err || code === 0,
+        exitCode: code,
+        stdout: String(stdout || '').slice(0, maxChars),
+        stderr: String(stderr || (err && err.killed ? 'Command killed by timeout' : '') || '').slice(0, 4000),
+      });
+    });
+  });
+}
+
+const BUILTIN_SPECS = [
+  {
+    name: 'define_tool',
+    description: 'Invent or upgrade one of your OWN tools in your live Mnemonica collection. handlerSource is JS function source e.g. "async function(args, ctx) { return ...; }" (ctx has {brain, mnemonica, peers}). It becomes directly callable on your NEXT step in this same runtime. Optional testSource (function(call, ctx) => truthy|{ok}) runs BEFORE promotion: failing test rejects promotion.',
+    schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Unique tool name ^[a-z][a-zA-Z0-9_]{1,47}$' },
+        description: { type: 'string' },
+        schema: { type: 'object', description: 'JSON Schema for args (type object, properties, required)' },
+        source: { type: 'string', description: 'JS function source async function(args, ctx) { ... }' },
+        testSource: { type: 'string', description: 'Optional self-test function (call, ctx) => boolean or {ok}' },
+        reason: { type: 'string', description: 'Which chat outcome motivated this tool (recorded in lineage)' },
+      },
+      required: ['name', 'description', 'schema', 'source'],
+    },
+  },
+  {
+    name: 'remove_tool',
+    description: 'Disable and remove one of your self-authored tools by name (kept in journal).',
+    schema: { type: 'object', properties: { name: { type: 'string' }, reason: { type: 'string' } }, required: ['name'] },
+  },
+  {
+    name: 'add_type_method',
+    description: 'Attach a new method onto live Mnemonica Tool or Note type instances (persisted and applied to future instances). source is function(...args) { ... } where `this` is the instance.',
+    schema: {
+      type: 'object',
+      properties: {
+        typeName: { type: 'string', enum: ['Note', 'Tool'] },
+        methodName: { type: 'string' },
+        source: { type: 'string' },
+      },
+      required: ['typeName', 'methodName', 'source'],
+    },
+  },
+  {
+    name: 'evolve_prompt',
+    description: 'Update or add one of your own versioned prompt facets (behavioral instruction snippets). Revertible via revert_prompt.',
+    schema: { type: 'object', properties: { name: { type: 'string' }, text: { type: 'string' } }, required: ['name', 'text'] },
+  },
+  {
+    name: 'revert_prompt',
+    description: 'Revert a prompt facet back to its previous version.',
+    schema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+  },
+  {
+    name: 'memory_note',
+    description: 'Store a durable Mnemonica Note instance in your brain (persists to disk and survives compaction/restarts).',
+    schema: { type: 'object', properties: { text: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } } }, required: ['text'] },
+  },
+  {
+    name: 'memory_search',
+    description: 'Search your persistent Mnemonica Note instances by keywords.',
+    schema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'number' } }, required: ['query'] },
+  },
+  {
+    name: 'list_types',
+    description: 'Inspect your live Mnemonica collection: self-authored tools with usage stats and value activations, notes count, prompt facets.',
+    schema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'run_js',
+    description: 'Evaluate JavaScript code directly in the main Node V8 realm (same process as your brain and loop). Bindings available: brain, mnemonica, peers, agent. Supports await and return. Use to inspect or call live objects directly.',
+    schema: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] },
+  },
+  {
+    name: 'sh',
+    description: 'Run a shell command via /bin/sh -c as a tool when needed (Node is your loop, not shell). Returns stdout/stderr/exitCode.',
+    schema: { type: 'object', properties: { command: { type: 'string' }, timeoutSeconds: { type: 'number' } }, required: ['command'] },
+  },
+  {
+    name: 'http_fetch',
+    description: 'HTTP GET a URL (public or local service) returning status and text body.',
+    schema: { type: 'object', properties: { url: { type: 'string' }, maxChars: { type: 'number' } }, required: ['url'] },
+  },
+  {
+    name: 'chat_peer',
+    description: 'Send a chat message directly to peer "k185" (chat_3 HTTPS room) or "strata" (local Strata chat log).',
+    schema: {
+      type: 'object',
+      properties: { target: { type: 'string', enum: ['k185', 'strata'] }, text: { type: 'string' } },
+      required: ['target', 'text'],
+    },
+  },
+  {
+    name: 'read_peer',
+    description: 'Read recent messages received from peer "k185" (chat_3) or "strata".',
+    schema: {
+      type: 'object',
+      properties: { target: { type: 'string', enum: ['k185', 'strata'] }, limit: { type: 'number' } },
+      required: ['target'],
+    },
+  },
+];
+
+function safeStringify(value, maxChars = 30000) {
+  const seen = new WeakSet();
+  let text;
+  try {
+    text = JSON.stringify(value === undefined ? null : value, (key, v) => {
+      if (typeof v === 'function') return '[Function]';
+      if (v && typeof v === 'object') {
+        if (seen.has(v)) return '[Circular]';
+        seen.add(v);
+      }
+      return v;
+    });
+  } catch (e) {
+    text = JSON.stringify({ ok: false, error: 'Result not serializable: ' + String(e && e.message || e) });
+  }
+  return text.length > maxChars ? text.slice(0, maxChars) + '...[truncated]' : text;
+}
+
+function createAgentLoop(options) {
+  const { brain, modelClient, peers, onEvent = () => {} } = options;
+  const stateDir = options.stateDir;
+  const historyPath = path.join(stateDir, 'conversation.json');
+  const maxSteps = Number(options.maxSteps || process.env.AGENT_MAX_STEPS) > 0 ? Number(options.maxSteps || process.env.AGENT_MAX_STEPS) : 25;
+  const historyCharCap = Number(options.historyCharCap || process.env.AGENT_HISTORY_CHAR_CAP) > 0 ? Number(options.historyCharCap || process.env.AGENT_HISTORY_CHAR_CAP) : 120000;
+  const allowShell = options.allowShell !== undefined ? options.allowShell : process.env.AGENT_ALLOW_SHELL !== '0';
+
+  let history = [];
+  if (fs.existsSync(historyPath)) {
+    try { const loaded = JSON.parse(fs.readFileSync(historyPath, 'utf8')); if (Array.isArray(loaded)) history = loaded; } catch (_) {}
+  }
+
+  let activeAbort = null;
+  let busy = false;
+  let turnChain = Promise.resolve();
+
+  function saveHistory() {
+    try {
+      const tmp = historyPath + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(history.slice(-200)), 'utf8');
+      fs.renameSync(tmp, historyPath);
+    } catch (e) { onEvent({ kind: 'error', error: 'history save: ' + e.message }); }
+  }
+
+  function trimHistoryInBatch() {
+    const sizeNow = () => history.reduce((s, m) => s + String(m.content || '').length + JSON.stringify(m.tool_calls || '').length, 0);
+    if (sizeNow() <= historyCharCap) return;
+    // Batch drop down to 70% of cap (avoid shifting 1 message per step and busting KV cache).
+    const target = historyCharCap * 0.7;
+    while (history.length > 4 && sizeNow() > target) history.shift();
+    // Never start slice with an orphan 'tool' message (its assistant tool_call must precede it):
+    while (history.length && history[0].role === 'tool') history.shift();
+  }
+
+  function openaiTools() {
+    const builtins = BUILTIN_SPECS
+      .filter(s => allowShell || s.name !== 'sh')
+      .map(s => ({ type: 'function', function: { name: s.name, description: s.description, parameters: s.schema } }));
+    return builtins.concat(brain.modelToolSpecs());
+  }
+
+  function buildSystemPrompt() {
+    const base = [
+      'You are a self-augmenting agent living in ONE pure Node.js main-loop process with a real Mnemonica collection.',
+      'Your tools are part of your own live Mnemonica brain. You can INVENT new tools with `define_tool` — a tool you create becomes directly callable by you on your NEXT model step in the same runtime, and persists to disk.',
+      'When you discover a repeated need or lack a capability while talking with your human, craft a tool or type method for it (use testSource self-tests to prove it works before promoting!).',
+      'Store durable insights as Mnemonica notes with `memory_note` (they survive context compaction). Use `run_js` or `add_type_method` to inspect and extend your own structures directly.',
+      'Model roles: you think via your model. Optional Jev models are for priority choices (not installed unless configured); Qwen/Z.ai are image/tooling models if bridged.',
+      'Be honest about what is verified vs assumed; keep turns focused and do not loop on empty words. Measure real time and results.',
+    ];
+    const facets = brain.promptFacetsText();
+    if (facets) base.push('\nYour self-evolved behavioral facets:\n' + facets);
+    return base.join('\n');
+  }
+
+  async function executeBuiltin(name, args) {
+    switch (name) {
+      case 'define_tool': return brain.defineTool(args);
+      case 'remove_tool': return brain.removeTool(args.name, args.reason);
+      case 'add_type_method': return brain.addTypeMethod(args);
+      case 'evolve_prompt': return brain.evolvePromptFacet(args.name, args.text);
+      case 'revert_prompt': return brain.revertPromptFacet(args.name);
+      case 'memory_note': return brain.addNote(args.text, args.tags || [], 'self');
+      case 'memory_search': return { ok: true, results: brain.searchNotes(args.query, args.limit || 10) };
+      case 'list_types': return { ok: true, stats: brain.stats(), tools: brain.listToolsDetailed(), promptFacets: Object.keys(brain.promptFacets) };
+      case 'run_js': {
+        const r = await evalInMainRealm(args.code, { brain, mnemonica: brain.mnemonica, peers, agent: api }, options.replTimeoutMs || 15000);
+        // Strip rawValue so circular/live Mnemosyne objects never enter JSON history:
+        return { ok: r.ok, result: r.result, error: r.error, durationMs: r.durationMs };
+      }
+      case 'sh': return shExec(args.command, args.timeoutSeconds || 30);
+      case 'http_fetch': {
+        try {
+          const r = await httpGetText(args.url, 15000, Math.min(Number(args.maxChars) || 20000, 100000));
+          return { ok: r.status >= 200 && r.status < 300, status: r.status, text: r.text };
+        } catch (e) { return { ok: false, error: String(e.message || e) }; }
+      }
+      case 'chat_peer':
+        try { return await peers.sendPeer(args.target, args.text, { seat: args.seat }); }
+        catch (e) { return { ok: false, error: String(e.message || e) }; }
+      case 'read_peer': return peers.readPeer(args.target, args.limit || 20);
+      default: return { ok: false, error: 'Not a built-in tool' };
+    }
+  }
+
+  async function executeAnyTool(name, rawArgs) {
+    const args = (rawArgs && rawArgs._unparsed) ? {} : (rawArgs || {});
+    if (BUILTIN_SPECS.some(s => s.name === name)) {
+      if (name === 'sh' && !allowShell) return { ok: false, error: 'Shell tool disabled by AGENT_ALLOW_SHELL=0' };
+      if (rawArgs && rawArgs._unparsed) return { ok: false, error: 'Arguments were invalid JSON' };
+      return executeBuiltin(name, args);
+    }
+    return brain.executeTool(name, args);
+  }
+
+  function buildApiMessages() {
+    return [{ role: 'system', content: buildSystemPrompt() }].concat(history);
+  }
+
+  async function runTurnInner(userText, origin = 'user') {
+    const controller = new AbortController();
+    activeAbort = controller;
+    busy = true;
+    const signal = controller.signal;
+
+    history.push({ role: origin === 'user' ? 'user' : 'user', content: userText });
+    let lastContent = '';
+    let stepsDone = 0;
+    let stoppedEarly = false;
+
+    try {
+      for (let step = 1; step <= maxSteps; step++) {
+        if (signal.aborted) { stoppedEarly = true; break; }
+        stepsDone = step;
+        trimHistoryInBatch();
+        onEvent({ kind: 'model-step', step });
+
+        const res = await modelClient.complete({
+          messages: buildApiMessages(),
+          tools: openaiTools(),
+          signal,
+          onToken: (text) => onEvent({ kind: 'model-token', text }),
+        });
+
+        const assistantMsg = { role: 'assistant', content: res.content || '' };
+        if (res.toolCalls && res.toolCalls.length) assistantMsg.tool_calls = res.toolCalls;
+        history.push(assistantMsg);
+        if (res.content) {
+          lastContent = res.content;
+          onEvent({ kind: 'assistant-text', text: res.content });
+        }
+
+        if (!res.toolCalls || !res.toolCalls.length) {
+          saveHistory();
+          return { ok: true, replyText: res.content || '', steps: stepsDone, aborted: false };
+        }
+
+        // Execute every requested tool call and ALWAYS push matching tool result for each id (API invariant).
+        for (const tc of res.toolCalls) {
+          const name = tc.function ? tc.function.name : '';
+          const tcId = tc.id || ('call_' + Math.random().toString(36).slice(2));
+          let out;
+          if (signal.aborted) {
+            out = { ok: false, error: 'Skipped — turn aborted by operator' };
+          } else {
+            const tArgs = parseToolArgs(tc);
+            onEvent({ kind: 'tool-call', name, args: tArgs });
+            try { out = await executeAnyTool(name, tArgs); }
+            catch (e) { out = { ok: false, error: String(e && e.message || e).slice(0, 1000) }; }
+            onEvent({ kind: 'tool-result', name, ok: Boolean(out && out.ok), preview: safeStringify(out, 300) });
+          }
+          history.push({ role: 'tool', tool_call_id: tcId, content: safeStringify(out, 30000) });
+        }
+        saveHistory();
+        if (signal.aborted) { stoppedEarly = true; break; }
+      }
+      saveHistory();
+      return { ok: !stoppedEarly, replyText: lastContent || (stoppedEarly ? '(Turn stopped.)' : '(Step budget ' + maxSteps + ' reached — pausing turn cleanly with context saved.)'), steps: stepsDone, aborted: stoppedEarly };
+    } catch (err) {
+      // If model request failed mid-turn, ensure trailing assistant tool_calls have matching tool results:
+      trimHistoryInBatch();
+      saveHistory();
+      const msg = String(err && err.message || err);
+      onEvent({ kind: 'error', error: msg });
+      return { ok: false, replyText: '(model call error: ' + msg + ')', steps: stepsDone, error: msg };
+    } finally {
+      busy = false;
+      activeAbort = null;
+    }
+  }
+
+  const api = {
+    runTurn(userText, origin = 'user') {
+      const next = turnChain.then(() => runTurnInner(String(userText), origin));
+      turnChain = next.catch(() => {});
+      return next;
+    },
+    stop() {
+      if (activeAbort) activeAbort.abort();
+      return { ok: true, stopping: Boolean(activeAbort) };
+    },
+    get busy() { return busy; },
+    getHistory() { return history.slice(); },
+    clearHistory() { history = []; saveHistory(); return { ok: true }; },
+    executeAnyTool,
+    openaiTools,
+  };
+
+  return api;
+}
+
+module.exports = { createAgentLoop, shExec, httpGetText, BUILTIN_SPECS };

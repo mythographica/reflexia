@@ -1,0 +1,331 @@
+'use strict';
+const { createBrain } = require('./brain');
+const { createModelClient } = require('./model');
+const { createPeers } = require('./peers');
+const { createAgentLoop, BUILTIN_SPECS } = require('./agent');
+const { createMcpHttpServer } = require('./mcp-http');
+const { createTui } = require('./tui');
+const { evalInMainRealm } = require('./repl');
+
+const BANNER_HELP = [
+  'Commands:',
+  '  /help              show this help',
+  '  /types             show live Mnemonica brain stats, self-authored tools and methods',
+  '  /tools             list self-authored tools (version, uses, activation, origin reason)',
+  '  /mcp               show MCP endpoint URL and tool count (tools load dynamically via tools/list_changed)',
+  '  /stats             status of agent, brain, model endpoint, peers',
+  '  /seat <self|k185|strata>  set where plain typed messages go (default: self = local agent model)',
+  '  @k185 <text>       send directly to k185 on chat_3 (bypasses local model)',
+  '  @strata <text>     send directly to local Strata room',
+  '  !<js code>         evaluate JS in this process main V8 realm (REPL — bindings: brain, peers, agent, mnemonica, mcpServer)',
+  '  /stop              abort current model turn (AbortController)',
+  '  /clear             clear conversation history (brain tools/notes stay intact)',
+  '  /quit  or  /exit   close TUI, MCP server and peers and exit cleanly',
+  '',
+  'MCP for Kimi CLI (~/.kimi-code/mcp.json or /mcp-config):',
+  '  { "mcpServers": { "reflexia-brain": { "url": "<MCP_URL>" } } }',
+].join('\n');
+
+const BUILTIN_TOOL_NAMES = BUILTIN_SPECS.map(s => s.name);
+
+async function createApp(options = {}) {
+  const stateDir = options.stateDir || process.env.AGENT_STATE_DIR || require('node:path').resolve(__dirname, '..', 'state');
+  const events = []; // ring buffer for headless/test observers
+  const tuiListeners = [];
+
+  let tui = null;
+  let mcpServer = null;
+  let peers = null;
+  let defaultSeat = 'self';
+
+  function emitEvent(ev) {
+    events.push(ev);
+    if (events.length > 500) events.shift();
+    if (!tui) return;
+    if (ev.kind === 'model-token') {
+      if (ev._first) tui.beginStream('agent> ');
+      tui.streamToken(ev.text);
+    } else if (ev.kind === 'model-step') {
+      if (ev.step > 1) tui.info('[step ' + ev.step + ']');
+    } else if (ev.kind === 'assistant-text') {
+      // If model did not stream tokens, print full text here:
+      tui.endStream();
+      if (ev.text) tui.model('agent> ' + ev.text);
+    } else if (ev.kind === 'tool-call') {
+      tui.tool('[tool] ' + ev.name + '(' + JSON.stringify(ev.args).slice(0, 220) + ')');
+    } else if (ev.kind === 'tool-result') {
+      tui.tool('  -> ' + (ev.ok ? 'ok' : 'error') + ': ' + String(ev.preview || '').slice(0, 220));
+    } else if (ev.kind === 'tool-defined') {
+      tui.info('[brain] ' + (ev.replaced ? 'upgraded' : 'invented') + ' tool "' + ev.name + '" v' + ev.version);
+    } else if (ev.kind === 'tool-removed') {
+      tui.info('[brain] removed tool "' + ev.name + '"');
+    } else if (ev.kind === 'error') {
+      tui.error('[error] ' + ev.error);
+    }
+  }
+
+  // Track whether streamed tokens arrived so assistant-text doesn't double-print:
+  let sawTokenInStep = false;
+  const origEmit = emitEvent;
+  function onEvent(ev) {
+    if (ev.kind === 'model-token') {
+      if (!sawTokenInStep) { sawTokenInStep = true; ev._first = true; }
+    } else if (ev.kind === 'assistant-text') {
+      if (sawTokenInStep) {
+        // Already streamed live to screen: end stream and print newline cleanly via TUI once:
+        if (tui) {
+          tui.writeRawLine('');
+        }
+        sawTokenInStep = false;
+        events.push(ev);
+        if (events.length > 500) events.shift();
+        return;
+      }
+    }
+    origEmit(ev);
+  }
+
+  const modelClient = options.modelClient || createModelClient({
+    url: options.modelUrl,
+    model: options.model,
+    apiKey: options.apiKey,
+    apiKeyFile: options.apiKeyFile,
+    timeoutMs: options.modelTimeoutMs,
+  });
+
+  const brain = createBrain({
+    stateDir,
+    mnemonica: options.mnemonica,
+    reservedNames: new Set(BUILTIN_TOOL_NAMES),
+    asyncTimeoutMs: options.asyncTimeoutMs,
+    onEvent: (ev) => { events.push(ev); if (events.length > 500) events.shift(); },
+    onToolsChanged: () => { if (mcpServer) mcpServer.notifyToolsChanged(); },
+    getPeers: () => peers,
+  });
+
+  peers = options.peers || createPeers({
+    strataLogPath: options.strataLogPath,
+    chat3Url: options.chat3Url,
+    chat3Token: options.chat3Token,
+    chat3TokenFile: options.chat3TokenFile,
+    chatSeat: options.chatSeat,
+    onLine: (m) => {
+      const line = '[' + (m.source === 'strata' ? 'strata' : 'chat_3') + ':' + m.seat + '] ' + String(m.text).slice(0, 600);
+      if (tui) tui.peer(line, m.source === 'strata' ? 'strata' : 'chat3');
+      events.push({ kind: 'peer-line', source: m.source, seat: m.seat, text: m.text });
+    },
+    onError: (msg) => { if (tui) tui.error('[peer] ' + msg); },
+  });
+
+  const agent = options.agentLoop || createAgentLoop({
+    brain, modelClient, peers, stateDir,
+    maxSteps: options.maxSteps,
+    onEvent,
+  });
+
+  async function runUserText(text, fromMcp = false) {
+    const clean = String(text || '').trim();
+    if (!clean) return { ok: false, replyText: 'Empty input' };
+    const r = await agent.runTurn(clean);
+    if (fromMcp && r.replyText && !sawTokenInStep && tui) tui.model('agent> ' + r.replyText);
+    return r;
+  }
+
+  async function doRepl(code) {
+    const r = await evalInMainRealm(code, { brain, mnemonica: brain.mnemonica, peers, agent, mcpServer }, options.replTimeoutMs || 10000);
+    return r;
+  }
+
+  const BUILTIN_MCP_TOOLS = [
+    { name: 'agent_chat', description: 'Run one turn on the local TUI agent brain and return its reply. Output also appears in the terminal TUI.', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } },
+    { name: 'brain_define_tool', description: 'Invent a new tool in this live Mnemonica brain — emits MCP notifications/tools/list_changed so new dyn_<name> tools can be selected via select_tools and called.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, description: { type: 'string' }, schema: { type: 'object' }, source: { type: 'string' }, testSource: { type: 'string' }, reason: { type: 'string' } }, required: ['name', 'description', 'schema', 'source'] } },
+    { name: 'brain_remove_tool', description: 'Remove a self-authored tool by name (emits tools/list_changed).', inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] } },
+    { name: 'brain_list_tools', description: 'List self-authored tools with versions, usage stats and brain stats.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'memory_note', description: 'Add a durable Mnemonica Note into shared brain notes.', inputSchema: { type: 'object', properties: { text: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } } }, required: ['text'] } },
+    { name: 'memory_search', description: 'Search shared Mnemonica Notes.', inputSchema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'number' } }, required: ['query'] } },
+    { name: 'repl_eval', description: 'Evaluate JS directly in this process main V8 realm (bindings: brain, peers, agent, mnemonica, mcpServer). Supports await and return.', inputSchema: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } },
+    { name: 'chat_peer', description: 'Send message to peer "k185" (chat_3) or "strata" (local Strata log) via this brain\'s peer interfaces.', inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['k185', 'strata'] }, text: { type: 'string' }, seat: { type: 'string' } }, required: ['target', 'text'] } },
+    { name: 'read_peer', description: 'Read recent incoming messages from "k185" or "strata".', inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['k185', 'strata'] }, limit: { type: 'number' } }, required: ['target'] } },
+    { name: 'tui_say', description: 'Print a line directly to the terminal TUI of this runtime (talk to the human at the terminal without invoking a model turn).', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } },
+    { name: 'brain_status', description: 'Status of runtime: brain stats, model URL/name (never API key), peers status, MCP SSE client count.', inputSchema: { type: 'object', properties: {} } },
+  ];
+
+  function mcpToolsList() {
+    return BUILTIN_MCP_TOOLS.concat(brain.mcpDynamicToolDescriptors());
+  }
+
+  async function mcpCallTool(name, args) {
+    switch (name) {
+      case 'agent_chat': {
+        const r = await runUserText(args.text, true);
+        return Object.assign({}, r, { replyText: r.replyText });
+      }
+      case 'brain_define_tool': return brain.defineTool(args);
+      case 'brain_remove_tool': return brain.removeTool(args.name);
+      case 'brain_list_tools': return { ok: true, stats: brain.stats(), tools: brain.listToolsDetailed() };
+      case 'memory_note': return brain.addNote(args.text, args.tags || [], args.author || 'mcp-kimi');
+      case 'memory_search': return { ok: true, results: brain.searchNotes(args.query, args.limit || 10) };
+      case 'repl_eval': {
+        const r = await evalInMainRealm(args.code, { brain, peers, agent, mnemonica: brain.mnemonica, mcpServer }, options.replTimeoutMs || 15000);
+        // Avoid returning giant rawValue objects into structuredContent by stripping rawValue:
+        return { ok: r.ok, result: r.result, error: r.error, durationMs: r.durationMs };
+      }
+      case 'chat_peer':
+        try { return await peers.sendPeer(args.target, args.text, { seat: args.seat || 'kimi' }); }
+        catch (e) { return { ok: false, error: String(e.message || e) }; }
+      case 'read_peer': return peers.readPeer(args.target, args.limit || 20);
+      case 'tui_say': {
+        const text = String(args.text || '');
+        if (tui) tui.info('[from MCP] ' + text);
+        return { ok: true, deliveredToTui: Boolean(tui) };
+      }
+      case 'brain_status':
+        return {
+          ok: true, brain: brain.stats(), peers: peers.status(),
+          model: { url: modelClient.url, model: modelClient.model },
+          mcp: mcpServer ? { url: mcpServer.url, sseClients: mcpServer.sseClientCount } : null,
+        };
+      default:
+        if (brain.hasMcpDynamic(name)) return brain.executeTool(String(name).slice(4), args);
+        return { ok: false, error: 'Unknown MCP tool: ' + name };
+    }
+  }
+
+  mcpServer = options.mcpServer || createMcpHttpServer({
+    port: options.mcpPort !== undefined ? options.mcpPort : undefined,
+    host: options.mcpHost || '127.0.0.1',
+    authToken: options.mcpAuthToken,
+    toolsProvider: mcpToolsList,
+    callTool: mcpCallTool,
+    healthProvider: () => ({ brain: brain.stats(), modelConfigured: Boolean(options.apiKey || process.env.AGENT_API_KEY || process.env.MODEL_API_KEY || options.apiKeyFile || process.env.AGENT_API_KEY_FILE), peers: peers.status() }),
+  });
+  await mcpServer.start();
+
+  async function closeAll() {
+    if (tui) tui.close();
+    peers.close();
+    await mcpServer.close();
+  }
+
+  if (!options.headless) {
+    tui = createTui({
+      input: options.input || process.stdin,
+      output: options.output || process.stdout,
+      ansi: options.ansi,
+      prompt: options.prompt || 'you> ',
+      onLine: async (line) => {
+        const text = String(line || '').trim();
+        if (!text) return;
+        if (text.startsWith('/')) {
+          const parts = text.slice(1).split(/\s+/);
+          const cmd = parts[0].toLowerCase();
+          const rest = text.slice(cmd.length + 1).trim();
+          if (cmd === 'quit' || cmd === 'exit') {
+            if (tui) tui.info('Closing reflexia/mcp...');
+            await closeAll();
+            if (options.exitOnQuit !== false) process.exit(0);
+            return;
+          }
+          if (cmd === 'help') { tui.info(BANNER_HELP.replaceAll('<MCP_URL>', mcpServer.url)); return; }
+          if (cmd === 'types') {
+            tui.info(JSON.stringify({ stats: brain.stats(), tools: brain.listToolsDetailed() }, null, 2));
+            return;
+          }
+          if (cmd === 'tools') {
+            const rows = brain.listToolsDetailed();
+            if (!rows.length) { tui.info('(no self-authored tools yet — ask the agent to invent one or use brain_define_tool via MCP)'); return; }
+            for (const t of rows) tui.info('  ' + t.name + ' v' + t.version + ' · uses=' + t.uses + ' ok=' + t.okCount + ' err=' + t.errCount + ' act=' + t.activation + ' — ' + t.description);
+            return;
+          }
+          if (cmd === 'mcp') {
+            tui.info('MCP endpoint: ' + mcpServer.url + ' (SSE clients connected: ' + mcpServer.sseClientCount + ', tools exposed: ' + mcpToolsList().length + ')');
+            return;
+          }
+          if (cmd === 'stats') {
+            tui.info(JSON.stringify({ busy: agent.busy, brain: brain.stats(), peers: peers.status(), model: { url: modelClient.url, model: modelClient.model }, mcpUrl: mcpServer.url }, null, 2));
+            return;
+          }
+          if (cmd === 'seat') {
+            const s = parts[1];
+            if (!['self', 'k185', 'strata'].includes(s)) { tui.error('Usage: /seat self | k185 | strata'); return; }
+            defaultSeat = s;
+            tui.setPrompt(s + '> ');
+            tui.info('Default input seat is now ' + s + (s !== 'self' ? ' (messages go straight to that peer, local model not called)' : ''));
+            return;
+          }
+          if (cmd === 'stop') { const r = agent.stop(); tui.info('Abort requested (' + r.stopping + ')'); return; }
+          if (cmd === 'clear') { agent.clearHistory(); tui.info('Conversation history cleared (brain tools/notes kept).'); return; }
+          if (cmd === 'repl') {
+            if (rest) { const r = await doRepl(rest); tui.info(r.ok ? r.result : 'ERR: ' + r.error); }
+            else tui.info('Type !<js code> to evaluate in main realm (e.g. !brain.stats())');
+            return;
+          }
+          tui.error('Unknown command /' + cmd + ' — type /help');
+          return;
+        }
+
+        if (text.startsWith('!')) {
+          const r = await doRepl(text.slice(1));
+          if (r.ok) tui.info(r.result); else tui.error(r.error);
+          return;
+        }
+        if (text.startsWith('@k185 ')) {
+          try { await peers.sendChat3(text.slice(6)); tui.peer('-> k185 (' + (chatPeerLabel()) + '): ' + text.slice(6)); }
+          catch (e) { tui.error('chat_3 send failed: ' + e.message); }
+          return;
+        }
+        if (text.startsWith('@strata ')) {
+          try { peers.sendStrata(text.slice(8)); tui.peer('-> strata: ' + text.slice(8)); }
+          catch (e) { tui.error('strata send failed: ' + e.message); }
+          return;
+        }
+
+        if (defaultSeat === 'k185') {
+          try { await peers.sendChat3(text); tui.peer('-> k185: ' + text); } catch (e) { tui.error(e.message); }
+          return;
+        }
+        if (defaultSeat === 'strata') {
+          try { peers.sendStrata(text); tui.peer('-> strata: ' + text); } catch (e) { tui.error(e.message); }
+          return;
+        }
+
+        // Default: local agent model turn (user line already echoed by terminal TUI readline in TTY; in piped mode print it for transcript clarity):
+        if (!tui || !tui.isTty) tui.user('you> ' + text);
+        try { await runUserText(text, false); }
+        catch (e) { tui.error('turn error: ' + e.message); }
+      },
+      onClose: async () => {
+        if (options.exitOnQuit !== false) {
+          await closeAll();
+          process.exit(0);
+        }
+      },
+    });
+  }
+
+  function chatPeerLabel() { return options.chatSeat || process.env.PEER_CHAT_SEAT || 'viktor'; }
+
+  if (tui) {
+    tui.info('Reflexia stdio brain + TUI started (pure Node main loop).');
+    tui.info('Model: ' + modelClient.model + ' @ ' + modelClient.url + ' (key set: ' + Boolean(options.apiKey || process.env.AGENT_API_KEY || process.env.MODEL_API_KEY || options.apiKeyFile || process.env.AGENT_API_KEY_FILE || process.env.MODEL_API_KEY_FILE) + ')');
+    tui.info('MCP for Kimi: ' + mcpServer.url + ' · CDP inspector: --inspect flag (default ws://127.0.0.1:9229) · Brain: ' + JSON.stringify(brain.stats()));
+    tui.info('Type /help for commands, @k185/@strata to message peers, !code for live JS REPL.');
+  }
+
+  return {
+    brain, agent, peers, modelClient, mcpServer,
+    events,
+    get tui() { return tui; },
+    repl: doRepl,
+    runUserText,
+    mcpCallTool,
+    mcpToolsList,
+    close: closeAll,
+  };
+}
+
+async function startApp(options = {}) {
+  return createApp(Object.assign({ exitOnQuit: true }, options));
+}
+
+module.exports = { createApp, startApp };

@@ -1,0 +1,14 @@
+{
+  "name": "reflexia-mcp-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-augmenting Mnemonica agent in a pure Node.js main-loop process: stdio TUI, loopback HTTP MCP server, live REPL and peer chat.",
+  "main": "src/app.js",
+  "scripts": {
+    "start": "node ./main.sh",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "mnemonica": "^1.5.3"
+  }
+}

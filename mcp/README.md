@@ -1,0 +1,202 @@
+# `mcp/` — self-augmenting Node main-loop brain with stdio TUI + MCP
+
+A single **pure Node.js main-loop process** that is simultaneously:
+
+1. **A terminal TUI agent** — you type on process stdin (`node --inspect ./main.sh`); its head and loop live in the Node main thread, not in a Python bridge.
+2. **A self-augmenting Mnemonica brain** — the model can invent its own tools (`define_tool`), attach methods to live types (`add_type_method`) and evolve its own prompt facets (`evolve_prompt`). Newly invented tools become directly callable by the local model **on its very next step in the same process** and persist to disk.
+3. **An MCP server (Streamable HTTP on loopback)** — so an external Kimi CLI session can plug into the *same live brain* as a "second brain": share notes, call self-authored tools, evaluate JS in the live V8 realm, or run a turn on the local agent.
+4. **An interface to peers k185 and local Strata** — optional direct chat routes to `chat_3` (k185) and a local Strata chat log file, both from the TUI and from tools/MCP.
+
+```text
+                         ONE Node.js process (main V8 realm, libuv loop)
+ you typing on stdin ──► stdio TUI (readline) ──┐
+                                                ├──► Agent loop (OpenAI-compatible HTTP client)
+ Kimi CLI (MCP client) ◄─ HTTP POST /mcp ── MCP server ─┤        │
+        ▲                  SSE GET /mcp                  │        ▼
+        └──────── notifications/tools/list_changed ──────┤   Mnemonica collection
+                                                         │   SelfBrain / Tool / Note
+ process main realm ◄── run_js / !repl / repl_eval ───────┤   (+ handlers Map, postCreation methods)
+                                                         ├──► Peers: Strata log file / k185 chat_3
+                                                         └──► CDP inspector (--inspect, plain Runtime.evaluate)
+```
+
+Why HTTP MCP in the same process instead of stdio MCP? **stdio belongs to your TUI.** If MCP also claimed stdio it would corrupt the chat stream. HTTP on `127.0.0.1` keeps both interfaces live inside one runtime so you and Kimi (or any other MCP client) share the exact same memory, tools and process.
+
+---
+
+## Quickstart
+
+Prerequisites: **Node.js 22+** and `mnemonica` (`^1.5.3`). Resolution order (`src/deps.js`):
+1. `MNEMONICA_PATH` env variable (explicit path to a `mnemonica` package),
+2. normal `require('mnemonica')` — run `npm install` inside `mcp/` to install it there,
+3. repo fallback: `<repo>/experiments/language-as-agent/node_modules/mnemonica` (if you already ran `npm install` in `experiments/language-as-agent`, no install in `mcp/` is needed).
+
+Launch from the repo root:
+
+```bash
+# Set your model key via env or a key file (never commit keys):
+export MODEL_API_KEY=...                 # or AGENT_API_KEY
+# export MODEL_API_KEY_FILE=/path/to/keyfile   # alternative to env value
+
+cd mcp
+node --inspect ./main.sh
+```
+
+`main.sh` is a **JavaScript file with a `#!/usr/bin/env node` shebang** — Node executes `.sh` entry files fine when passed explicitly, which gives you the literal `node --inspect ./main.sh` entry shape.
+
+> **Port 9229 already busy (e.g. local Strata `run.js` already holds inspector 9229)?**
+> Node's `--inspect` bind conflict is non-fatal (it prints a warning and keeps running without inspector), or better pick an explicit free inspector port:
+> `node --inspect=9228 ./main.sh` or `node --inspect=0 ./main.sh` (ephemeral port; the chosen `ws://127.0.0.1:<port>` is printed on stderr in `Debugger listening on ...`).
+
+Once running, you should see lines like:
+
+```text
+Reflexia stdio brain + TUI started (pure Node main loop).
+Model: k3.2-flash @ https://api.kimi.com/coding/v1/chat/completions (key set: true)
+MCP for Kimi: http://127.0.0.1:18777/mcp · CDP inspector: --inspect flag (default ws://127.0.0.1:9229) · Brain: {"toolsCount":0,...}
+```
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MODEL_API_KEY` or `AGENT_API_KEY` | none | Model bearer key (or `MODEL_API_KEY_FILE` / `AGENT_API_KEY_FILE` path to a key file) |
+| `AGENT_MODEL_URL` or `MODEL_CHAT_URL` | `https://api.kimi.com/coding/v1/chat/completions` | OpenAI-compatible `/chat/completions` endpoint (local server URL works too) |
+| `AGENT_MODEL` or `MODEL_NAME` | `k3.2-flash` | Model name sent in requests |
+| `MCP_PORT` | `18777` | Loopback MCP HTTP port on `127.0.0.1` (always bound to loopback; `0` picks an ephemeral port) |
+| `MCP_AUTH_TOKEN` | unset | Optional Bearer token required on MCP POSTs (leave unset for local single-user loopback, set if exposing beyond) |
+| `AGENT_STATE_DIR` | `./state` inside `mcp/` | Where `brain-state.json`, `journal.jsonl` and `conversation.json` live (gitignored) |
+| `AGENT_ALLOW_SHELL` | `1` | Set `AGENT_ALLOW_SHELL=0` to remove/disable the `sh` shell tool |
+| `AGENT_MAX_STEPS` | `25` | Max tool-loop model steps per user turn |
+| `AGENT_HISTORY_CHAR_CAP` | `120000` | History trim threshold (batch drops to 70% to preserve KV prefix cache) |
+| `STRATA_CHAT_LOG` | unset (peer disabled) | Path to local Strata chat log file for sending/reading Strata messages |
+| `CHAT3_URL` | unset (peer disabled) | HTTPS chat room URL for k185 `chat_3` |
+| `CHAT3_TOKEN` or `CHAT3_TOKEN_FILE` | unset | Token for `chat_3` (`X-Room-Token` header; never printed) |
+| `PEER_CHAT_SEAT` | `viktor` | Seat name used when you send messages to peers from TUI/tools |
+| `MNEMONICA_PATH` | auto | Explicit path to `mnemonica` module if not resolvable normally |
+
+---
+
+## Connecting Kimi CLI to this brain via MCP
+
+Keep `node --inspect ./main.sh` running in its terminal. In your Kimi CLI configuration (`~/.kimi-code/mcp.json` for user scope, or `<project>/.kimi-code/mcp.json` for project scope with workspace trust — you can also run `/mcp-config` in Kimi CLI), add:
+
+```json
+{
+  "mcpServers": {
+    "reflexia-brain": {
+      "url": "http://127.0.0.1:18777/mcp",
+      "toolTimeoutMs": 180000
+    }
+  }
+}
+```
+
+- **Live config updates:** Kimi CLI watches `mcp.json` and applies edits automatically without restarting your CLI session.
+- **Dynamic tool deltas:** the server advertises `capabilities.tools.listChanged = true` and keeps an SSE stream open for clients that request `GET` with `Accept: text/event-stream`. Whenever `brain_define_tool` or `brain_remove_tool` runs (from TUI, from local model, or from Kimi over MCP), it broadcasts `notifications/tools/list_changed`.
+- **Self-authored tools on MCP:** exposed as `dyn_<name>` alongside the 11 fixed tools below. Whether a client re-fetches `tools/list` on `list_changed` or uses dynamic `select_tools` loading depends on the client — **even without dynamic reload**, Kimi can always call `brain_define_tool` (local agent sees its tools immediately next step regardless) and can bridge into any local brain state through `repl_eval` or run a local agent turn with `agent_chat`.
+- **Loopback default:** binds `127.0.0.1` only. Do not expose it to a network without setting `MCP_AUTH_TOKEN`.
+
+### Fixed MCP tools (always present)
+
+| Tool | What it does |
+|---|---|
+| `agent_chat` | Runs one full turn on the local TUI agent model and returns its reply (also shown in the terminal TUI). |
+| `brain_define_tool` | Defines/upgrades a self-authored Mnemonica `Tool` (runs optional `testSource` gate), emits `tools/list_changed`, returns version. |
+| `brain_remove_tool` | Removes a self-authored tool from active set (emits `tools/list_changed`; history stays in journal). |
+| `brain_list_tools` | Lists active self-authored tools with versions, usage stats, `activation` and origin reason. |
+| `memory_note` | Adds a persistent Mnemonica `Note` instance (shared with the local agent's `memory_note`/`memory_search`). |
+| `memory_search` | Keyword-searches those shared notes. |
+| `repl_eval` | Evaluates JS in the process main V8 realm (bindings: `brain`, `peers`, `agent`, `mnemonica`, `mcpServer`; supports `await` and `return`). Returns inspected string (live object handles are not serialized into structured content). |
+| `chat_peer` | Sends a message to `target: "k185"` (chat_3) or `"strata"` (local log). |
+| `read_peer` | Reads recent buffered incoming messages from `"k185"` or `"strata"`. |
+| `tui_say` | Prints a line directly into the operator's terminal TUI without invoking a model turn. |
+| `brain_status` | Brain stats, model URL/model name (never key), peer configuration status and MCP SSE client count. |
+| `dyn_<name>` | Each active self-authored tool, callable with its JSON Schema args. |
+
+Also implements `initialize` (echoes `protocolVersion`), `ping`, `notifications/*` (HTTP `202`), JSON-RPC batch arrays, `resources/list` and `prompts/list` (empty lists), and `GET /health` (plain HTTP JSON liveness check). Notifications do not require a session handshake to inspect, and `Mcp-Session-Id` is returned on responses for clients that track it.
+
+---
+
+## Using the TUI (you on stdin)
+
+| Input | Action |
+|---|---|
+| plain text | Run a turn on the local agent model (uses your model endpoint + key). |
+| `!1 + 2` or `!await brain.executeTool('foo', { n: 3 })` | Evaluate JS directly in main V8 realm — instant local REPL, **no model call**. |
+| `@k185 <text>` | Send directly to k185 on `chat_3` (no local model call). |
+| `@strata <text>` | Append directly to local Strata chat log (no local model call). |
+| `/seat k185` or `/seat strata` or `/seat self` | Change where **plain** messages go (`k185` / `strata` = straight to peer; `self` = local model), updating prompt label. |
+| `/tools` | List self-authored tools with versions, `uses`, `ok`/`err` counts and `activation`. |
+| `/types` | Print brain stats and detailed tool list JSON. |
+| `/mcp` | Print MCP endpoint URL, connected SSE client count and total exposed tool count. |
+| `/stats` | Agent busy flag, brain stats, peer config status, model URL/name and MCP URL. |
+| `/repl` or `/repl <js>` | REPL hint or evaluate inline expression. |
+| `/stop` | `AbortController.abort()` on current model turn (queued/in-flight tool loop stops cleanly after pushing matching `tool` results for every `tool_call` id so API history invariants stay intact). |
+| `/clear` | Clear conversation message history (self-authored tools, methods, prompt facets and notes **stay**). |
+| `/help` | Print command help + MCP config snippet. |
+| `/quit` or `/exit` | Close TUI, peers polling timers and MCP HTTP server, then exit `0`. |
+
+### Incoming peer messages
+
+- **Strata:** when `STRATA_CHAT_LOG` is set, a timer (unref'd, every ~700ms) reads only bytes appended *after* startup and parses `YYYY-MM-DD HH:MM:SS seat> message` lines into the TUI (colored) and the inbox buffer (`read_peer` / `read_peer` MCP tool). Sends append `timestamp seat> text` lines. Without `STRATA_CHAT_LOG`, `@strata` reports a clear error and does nothing.
+- **k185 `chat_3`:** when both `CHAT3_URL` and token are set, syncs initial offset and polls `GET <CHAT3_URL>?after=<offset>` with `X-Room-Token`, splitting `**seat:**` Markdown blocks into inbox/TUI. Sends `POST` `**seat:** text` bodies. Peer interfaces never make any network request unless configured.
+
+---
+
+## REPL and CDP 9229 (both you and Kimi inside the live runtime)
+
+- **Terminal REPL:** `!brain.stats()`, `!brain.listToolsDetailed()`, `!await agent.runTurn('...')` run synchronously/awaited in the main realm via `src/repl.js` (`vm.runInThisContext` + async wrapper with expression-then-statement fallback and async timeout race).
+- **MCP REPL:** `repl_eval` executes the same `evalInMainRealm` from Kimi over HTTP — same realm, same live objects.
+- **CDP (`--inspect`):** gives full Chrome DevTools Protocol access to the exact V8 isolate running TUI, brain and MCP. **Rule when inspecting a live agent:** use plain `Runtime.evaluate` only; **never** call `Debugger.enable` or pause on a live loop (pausing stalls its real turns).
+
+---
+
+## How self-augmentation works inside this process
+
+- **Mnemonica collection:** `mnemonica.createTypesCollection({ strictChain: false, blockErrors: true })` defines `SelfBrain` (root instance), `Tool` (versioned tool instances) and `Note` (durable memory instances). `col.subtypes` is the live type map.
+- **Why a separate `handlers` Map?** Mnemonica instances carry JSON-safe state (name, schema JSON, source string, version, usage counters, `activation`, `originText` lineage reason). Compiled JS functions live in a runtime `Map` and are recompiled from persisted `source` strings on restore — functions are never naively `JSON.stringify`-ed.
+- **`define_tool` promotion gate:** validates name (`^[a-z][a-zA-Z0-9_]{1,47}$`), refuses built-in tool name collisions (reserved names set), compiles `source` (must evaluate to a function; max 60k chars), and — if `testSource` is provided — runs `testSource(call, ctx)` *before* promoting. If the test returns `false` / `{ok:false}`, throws or times out, promotion is **rejected** and any previous version stays live.
+- **Immediate next-step availability:** `agent.openaiTools()` concatenates built-in tool specs + `brain.modelToolSpecs()` freshly on **every** model request. A tool created in step N is in `tools` of step N+1.
+- **Live type methods:** `add_type_method` compiles a `function(...)` attached to `Note` or `Tool`, patches existing live instances immediately and is also applied by a `postCreation` hook to all future instances. Persisted and restored on boot. `then`/`constructor`/`__proto__`/`prototype` names are denied.
+- **Versioned prompt self-evolution:** `evolve_prompt` stores versioned facets (`prevText` retained); system prompt is rebuilt per step with `promptFacetsText()`. `revert_prompt` rolls back.
+- **Value/activation feedback:** each successful tool call updates `activation = 0.85 * activation + 0.2`; failure damps `activation = max(0, 0.85 * activation - 0.2)` and records `lastError`. Handler executions run with an async timeout (`Promise.race` with cleared timer).
+- **Tool execution safety:** `brain.executeTool` validates args against JSON Schema (types, required fields, enums, nested arrays/objects) *before* running the handler. Tool results entering model history go through a cycle-safe serializer that also stringifies functions as placeholders (prevents circular-object crashes and raw Mnemosyne handle leakage). `run_js` strips the raw value reference from its return into tool history.
+- **Persistence:** `AGENT_STATE_DIR` holds:
+  - `brain-state.json` — atomic write (`tmp` + `rename`) of tools, last 500 notes, dynamic methods and prompt facets.
+  - `journal.jsonl` — append-only audit log of promotions, rejections, removals, method/facet changes and restores.
+  - `conversation.json` — last 200 chat messages.
+
+### Built-in tools available to the local model
+
+`define_tool`, `remove_tool`, `add_type_method`, `evolve_prompt`, `revert_prompt`, `memory_note`, `memory_search`, `list_types`, `run_js` (main-realm JS, bindings `brain`, `mnemonica`, `peers`, `agent`), `sh` (`/bin/sh -c` with timeout, disable with `AGENT_ALLOW_SHELL=0`), `http_fetch` (HTTP/HTTPS GET), `chat_peer`, `read_peer` — **plus** every active self-authored tool by its bare name.
+
+---
+
+## Trust boundary (read before pointing at untrusted endpoints)
+
+This runtime intentionally mirrors `strata-loop` privilege, **not** k185's container worker sandbox:
+
+- `run_js`, `repl_eval`, `!<code>` and all self-authored tool handlers execute **directly in the main Node V8 thread** with full local user privileges (`require`, `fs`, `process`, child processes, network, timers).
+- `sh` is enabled by default (toggle `AGENT_ALLOW_SHELL=0` to disable). Async timeouts bound *waiting* on a Promise but cannot interrupt an infinite **synchronous** loop in main-thread JS — a synchronous infinite loop freezes TUI, MCP and REPL together. Inspect/sync debug with care.
+- Only point it at model endpoints you trust to write code on your machine, and run under an OS account whose filesystem/network blast radius you accept.
+- Tokens/keys are read from env or key files at call time and are **never** persisted in `brain-state.json`, `conversation.json` or exposed in `brain_status`/`/health`.
+
+---
+
+## Offline tests (no API keys required)
+
+```bash
+cd mcp
+npm test
+```
+
+Verified on Node `v22.23.2`: **7 tests, 7 pass, 0 fail** (`node --test`, finishes in **<1s** total wall time, clean exit — all servers closed on ephemeral ports, no lingering timers). Coverage of the suites:
+
+1. `test/brain.test.js` — promotion with passing `testSource`, pre-run schema rejection, failing `testSource` rejection preserving live version, version upgrade with usage preservation, `Note`/`Tool` dynamic methods on live and fresh hook-created instances, denied method names, prompt evolve/revert, restart replay persistence, `removeTool`, reserved names and change callbacks.
+2. `test/e2e-loop.test.js` — end-to-end agent turn against a loopback fake SSE model: `define_tool` (streamed in split argument chunks) → model sees `doubleIt` on step 2 → calls it → answers `'42 is the answer.'`; same runtime serves `dyn_doubleIt` via MCP and `repl`; `run_js` circular result serialization; model HTTP 500 error and non-stream JSON response paths.
+3. `test/mcp-http.test.js` — `/health`, `initialize` protocol/version/session header, `202` notification, `tools/list`, `memory_note`/`memory_search`/`repl_eval` over HTTP MCP, live SSE stream receiving `notifications/tools/list_changed` after `brain_define_tool`, `dyn_tripleIt` execution and reserved-name rejection via MCP.
+4. `test/tui-and-peers.test.js` — piped stdio TUI `!` REPL, `@strata` send to log file, `/seat strata` plain routing, incoming log polling into TUI, `/quit` clean shutdown, `parseChat3Blocks` parser.
+5. `test/main-sh-spawn.test.js` — real child spawn of `node --inspect=0 ./main.sh`: TUI banner + live HTTP `/health` probe + `/quit` clean exit code `0`.
+
+Known verified limits (honest): offline suites test the full loop with a scripted loopback model — they are **not** a live Moonshot/model quality benchmark. Live model compatibility depends on your endpoint's OpenAI tool-calling SSE format (`delta.tool_calls` with `index` and `function.arguments` fragments, or plain non-stream JSON choices).
