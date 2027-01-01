@@ -56,7 +56,7 @@ chmod 700 starter.sh
 ./starter.sh
 ```
 
-`starter.sh` fails fast with a clear message if `MODEL_API_KEY` is empty, binds CDP inspector to `127.0.0.1` on `INSPECT_PORT` (default `9228` to avoid clashing with local Strata on `9229`; override `INSPECT_PORT=9229 ./starter.sh` or `INSPECT_PORT=0 ./starter.sh` for an ephemeral port), and forwards extra CLI arguments to `main.sh`. Never commit `starter.sh` — `node scripts/check-secrets.mjs --untracked` from the repo root relies on `.gitignore` to exclude it.
+`starter.sh` always launches Node with **`--expose-internals`** enabled (per Viktor's standing Reflexia rule — exposes `internal/vm` and `internal/modules/cjs/loader` etc. for runtime experiments), fails fast with a clear message if `MODEL_API_KEY` is empty, binds CDP inspector to `127.0.0.1` on `INSPECT_PORT` (default `9228` to avoid clashing with local Strata on `9229`; override `INSPECT_PORT=9229 ./starter.sh` or `INSPECT_PORT=0 ./starter.sh` for an ephemeral port), and forwards extra CLI arguments to `main.sh`. Never commit `starter.sh` — `node scripts/check-secrets.mjs --untracked` from the repo root relies on `.gitignore` to exclude it.
 
 > **Port 9229 already busy (e.g. local Strata `run.js` already holds inspector 9229)?**
 > Node's `--inspect` bind conflict is non-fatal (it prints a warning and keeps running without inspector), or better pick an explicit free inspector port:

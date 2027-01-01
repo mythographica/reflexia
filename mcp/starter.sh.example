@@ -39,4 +39,4 @@ if [ -z "${MODEL_API_KEY}" ]; then
   exit 1
 fi
 
-exec node "--inspect=127.0.0.1:${INSPECT_PORT}" ./main.sh "$@"
+exec node --expose-internals "--inspect=127.0.0.1:${INSPECT_PORT}" ./main.sh "$@"
