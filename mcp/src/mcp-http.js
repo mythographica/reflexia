@@ -240,7 +240,15 @@ function createMcpHttpServer(options) {
       }
       sseClients.clear();
       if (server) {
-        await new Promise(r => server.close(() => r()));
+        const srv = server;
+        await new Promise((r) => {
+          // Force-close all remaining keep-alive/SSE sockets so server.close callback cannot hang shutdown:
+          srv.close(() => r());
+          if (typeof srv.closeAllConnections === 'function') {
+            try { srv.closeAllConnections(); } catch (_) {}
+          }
+          setTimeout(r, 1500).unref();
+        });
         server = null;
       }
     },

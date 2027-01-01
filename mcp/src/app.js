@@ -491,7 +491,14 @@ async function createApp(options = {}) {
       brain3d.close();
       if (tui) tui.close();
       peers.close();
-      await mcpServer.close();
+      // Bound MCP close so a lingering keep-alive socket can never hang shutdown before process.exit(0):
+      await Promise.race([
+        mcpServer.close(),
+        new Promise(r => { const t = setTimeout(r, 2000); if (t.unref) t.unref(); }),
+      ]);
+      // Close server-side inspector agent so process.exit(0) never stalls on "Waiting for the debugger to disconnect..."
+      // when a CDP client that ran Runtime.evaluate (monitor/DevTools) is still connected:
+      try { require('node:inspector').close(); } catch (_) {}
     })();
     return closePromise;
   }
@@ -509,7 +516,10 @@ async function createApp(options = {}) {
         if (agent.busy) agent.stop();
       },
       onQuit: async () => {
-        await closeAll();
+        await Promise.race([
+          closeAll(),
+          new Promise(r => { const t = setTimeout(r, 3500); if (t.unref) t.unref(); }),
+        ]);
         if (options.exitOnQuit !== false) process.exit(0);
       },
       onLine: async (line, images = []) => {
