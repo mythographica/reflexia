@@ -3,3 +3,4 @@ state/
 *.log
 *.tmp
 starter.sh
+starter-strata.sh

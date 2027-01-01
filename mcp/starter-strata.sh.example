@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Starter for Strata on the shared Reflexia mcp runtime (profile 'strata' — fenced-js model loop on local Qwen).
+# Copy to starter-strata.sh (gitignored) or let scripts/strata-cutover.sh create and launch it for you.
+set -euo pipefail
+cd "$(dirname "$0")"
+DIR="$PWD"
+DEFAULT_CHAT_S="$(cd "$DIR/../../chat_s" 2>/dev/null && pwd || true)"
+export STRATA_HOME="${STRATA_HOME:-$DEFAULT_CHAT_S}"
+if [ -z "$STRATA_HOME" ] || [ ! -d "$STRATA_HOME" ]; then
+  echo "STRATA_HOME directory not found — set STRATA_HOME to your existing chat_s directory." >&2
+  exit 1
+fi
+
+# Dedicated mcp state dir for Strata's mcp process so she NEVER shares mcp brain-state/peers files with node-kimi:
+export AGENT_STATE_DIR="${AGENT_STATE_DIR:-$STRATA_HOME/mcp-state}"
+mkdir -p "$AGENT_STATE_DIR"
+
+export AGENT_PROFILE="strata"
+export STRATA_URL="${STRATA_URL:-http://127.0.0.1:8095/v1/chat/completions}"
+export STRATA_MODEL="${STRATA_MODEL:-local-qwen4-q4-k-m}"
+export STRATA_API_KEY="${STRATA_API_KEY:-}"
+
+# Her existing room log stays her chat room (continuous in-between chat history with us):
+export LOCAL_ROOM_LOG="${LOCAL_ROOM_LOG:-$STRATA_HOME/strata.chat.log}"
+export AGENT_SEAT="${AGENT_SEAT:-strata}"      # her replies land in room as 'strata>' and @strata wakes her
+export PEER_CHAT_SEAT="${PEER_CHAT_SEAT:-viktor}"
+
+# Loopback MCP for this Strata runtime (separate port from node-kimi's 18777):
+export MCP_PORT="${MCP_PORT:-18779}"
+
+# CDP inspector port (9229 once old chat_s/run.js has exited; override INSPECT_PORT if busy):
+export INSPECT_PORT="${INSPECT_PORT:-9229}"
+
+# One-time migration snapshot path — used ONLY on first boot before <AGENT_STATE_DIR>/strata-session.json exists.
+export STRATA_SESSION_SNAPSHOT="${STRATA_SESSION_SNAPSHOT:-}"
+
+exec node --expose-internals "--inspect=127.0.0.1:${INSPECT_PORT}" ./main.sh "$@"

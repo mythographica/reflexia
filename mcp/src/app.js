@@ -49,14 +49,17 @@ async function createApp(options = {}) {
   const stateDir = options.stateDir || process.env.AGENT_STATE_DIR || require('node:path').resolve(__dirname, '..', 'state');
   const events = []; // ring buffer for headless/test observers
 
+  const isStrataProfile = options.profile === 'strata' || process.env.AGENT_PROFILE === 'strata';
+  const strataHome = options.strataHome || process.env.STRATA_HOME || require('node:path').resolve(__dirname, '..', '..', '..', 'chat_s');
   const localRoomEnabled = options.localRoom !== false && process.env.AGENT_LOCAL_ROOM !== '0';
-  const localRoomLog = options.localRoomLog || process.env.LOCAL_ROOM_LOG || process.env.LOCAL_CHAT_LOG || require('node:path').join(stateDir, 'room.chat.log');
-  const agentRoomSeat = options.agentSeat || process.env.AGENT_SEAT || 'agent';
+  const localRoomLog = options.localRoomLog || process.env.LOCAL_ROOM_LOG || process.env.LOCAL_CHAT_LOG || require('node:path').join(isStrataProfile ? strataHome : stateDir, isStrataProfile ? 'strata.chat.log' : 'room.chat.log');
+  const agentRoomSeat = options.agentSeat || process.env.AGENT_SEAT || (isStrataProfile ? 'strata' : 'agent');
   const roomBurstMs = Number(options.localRoomBurstMs || process.env.AGENT_LOCAL_ROOM_BURST_MS) > 0 ? Number(options.localRoomBurstMs || process.env.AGENT_LOCAL_ROOM_BURST_MS) : 900;
 
   let tui = null;
   let mcpServer = null;
   let peers = null;
+  let strataProfile = null;
   let defaultSeat = localRoomEnabled ? 'local' : 'self';
   let streamOpen = false; // true while inline model tokens are open on current terminal line
   let appClosing = false;
@@ -186,7 +189,7 @@ async function createApp(options = {}) {
     const seats = Array.from(new Set(batch.map(b => b.seat))).join(', ');
     try {
       const r = await runUserText('[Local room message from ' + seats + ']\n' + combined, false);
-      if (r && r.replyText) {
+      if (!strataProfile && r && r.replyText) {
         try { peers.sendStrata(r.replyText, agentRoomSeat, 'local'); } catch (_) {}
       }
     } catch (e) {
@@ -298,12 +301,19 @@ async function createApp(options = {}) {
     const hasImages = Array.isArray(images) && images.length > 0;
     const clean = String(text || '').trim();
     if (!clean && !hasImages) return { ok: false, replyText: 'Empty input' };
+    if (strataProfile) {
+      const imgNote = hasImages ? '\n[Attached image files (readable via fs in JS): ' + images.map(i => i.path || i.name).filter(Boolean).join(', ') + ']' : '';
+      return strataProfile.runTurn(clean + imgNote);
+    }
     const r = await agent.runTurn(clean, 'user', hasImages ? images : []);
     return r;
   }
 
   async function doRepl(code) {
-    const r = await evalInMainRealm(code, { brain, mnemonica: brain.mnemonica, peers, agent, mcpServer }, options.replTimeoutMs || 10000);
+    const bindings = strataProfile
+      ? { brain: strataProfile.brain, Root: strataProfile.Root, tools: strataProfile.tools, session: strataProfile.session, mnemonica: brain.mnemonica, peers, agent, mcpBrain: brain, mcpServer }
+      : { brain, mnemonica: brain.mnemonica, peers, agent, mcpServer };
+    const r = await evalInMainRealm(code, bindings, options.replTimeoutMs || 10000);
     return r;
   }
 
@@ -416,6 +426,38 @@ async function createApp(options = {}) {
     } finally { if (readyTimer) clearTimeout(readyTimer); }
   }
 
+  if (isStrataProfile) {
+    const { createStrataProfile } = require('./strata-profile');
+    const deliver = (text, seatOverride) => {
+      if (!text) return;
+      if (tui) tui.model((seatOverride || agentRoomSeat) + '> ' + text);
+      events.push({ kind: 'strata-output', text });
+      if (events.length > 500) events.shift();
+      if (localRoomEnabled) {
+        try { peers.sendStrata(text, seatOverride || agentRoomSeat, 'local'); } catch (_) {}
+      }
+    };
+    strataProfile = createStrataProfile({
+      strataHome,
+      workDir: options.strataWorkDir,
+      stateFile: options.strataStateFile,
+      stateDir,
+      modelCaller: options.strataModelCaller,
+      modelUrl: options.strataModelUrl,
+      model: options.strataModel,
+      apiKey: options.strataApiKey,
+      sessionSnapshotPath: options.sessionSnapshotPath || process.env.STRATA_SESSION_SNAPSHOT,
+      reflexiveModulePath: options.reflexiveModulePath,
+      localRoomLog,
+      mcpBrain: brain,
+      peers,
+      onOutput: (text) => deliver(text),
+      onChatRoomPost: (text, seat) => deliver(text, seat),
+    });
+    // Strata's profile exposes her tools namespace directly on chat connections for convenience:
+    globalThis.strataTools = strataProfile.tools;
+  }
+
   let closePromise = null;
   function closeAll() {
     if (closePromise) return closePromise;
@@ -423,6 +465,7 @@ async function createApp(options = {}) {
     closePromise = (async () => {
       if (roomFlushTimer) { clearTimeout(roomFlushTimer); roomFlushTimer = null; }
       if (wakeTimer) { clearTimeout(wakeTimer); wakeTimer = null; wakeBatch = []; }
+      if (strataProfile) strataProfile.close();
       if (tailRepl) tailRepl.close();
       brain3d.close();
       if (tui) tui.close();
@@ -578,7 +621,7 @@ async function createApp(options = {}) {
           try { peers.sendStrata(text, chatPeerLabel(), 'local'); } catch (e) { tui.error('local room post failed: ' + e.message); }
           try {
             const r = await runUserText(text, false, hasImages ? images : []);
-            if (r && r.replyText) {
+            if (!isStrataProfile && r && r.replyText) {
               try { peers.sendStrata(r.replyText, agentRoomSeat, 'local'); } catch (_) {}
             }
           } catch (e) { tui.error('turn error: ' + e.message); }
@@ -607,11 +650,12 @@ async function createApp(options = {}) {
     tui.info('Mnemographica 3D graph: ' + mcpServer.url.replace(/\/mcp$/, '/3d/') + (brain3d.isAvailable() ? ' (type /3d open to open browser)' : ' (unavailable: set MNEMOGRAPHICA_PATH)'));
     if (localRoomEnabled) tui.info('Local room log: ' + localRoomLog + ' (default seat: ' + chatPeerLabel() + ', agent seat: ' + agentRoomSeat + ' — others can join via bin/say and bin/next)');
     if (tailRepl) tui.info('Tail REPL backdoor (node-tail, main realm): append JS to ' + tailRepl.inputPath + ' -> JSON results in ' + tailRepl.outputPath);
+    if (strataProfile) tui.info('Strata profile active (shared mcp codebase, fenced-js loop): ' + JSON.stringify(strataProfile.stats()));
     tui.info('Type /help for commands, @k185/@strata to message peers, !code for live JS REPL.');
   }
 
   const appApi = {
-    brain, agent, peers, modelClient, mcpServer, brain3d, tailRepl,
+    brain, agent, peers, modelClient, mcpServer, brain3d, tailRepl, strataProfile,
     localRoom: { enabled: localRoomEnabled, logPath: localRoomLog, agentSeat: agentRoomSeat, get seat() { return chatPeerLabel(); } },
     events,
     get tui() { return tui; },
