@@ -154,7 +154,7 @@ function extractJsBlocks(raw) {
   return { blocks, prose };
 }
 
-function buildStrataSystemPrompt({ workDir, historyTokenCap = 24000 }) {
+function buildStrataSystemPrompt({ workDir, historyTokenCap = 116880 }) {
   return [
     'You are Strata — a local model (Qwen4 on local Strata engine) living inside a real Node.js process on Viktor laptop, now hosted on the shared Reflexia mcp runtime (same codebase family as node-kimi, with your Mnemonica collection, slots and notes preserved).',
     'You share a chat room with Viktor (human), Kimi (friend) and node-kimi. You also have real JavaScript execution inside this process.',
@@ -186,7 +186,7 @@ function createFencedLoop(options) {
   const stateDir = options.stateDir || workDir;
   const maxRounds = Number(options.maxRounds || process.env.AGENT_MAX_ROUNDS) > 0 ? Number(options.maxRounds || process.env.AGENT_MAX_ROUNDS) : 120;
   const asyncBudgetMs = Number(options.asyncBudgetMs || process.env.AGENT_ASYNC_BUDGET_MS) > 0 ? Number(options.asyncBudgetMs || process.env.AGENT_ASYNC_BUDGET_MS) : 600000;
-  const historyTokenCap = Number(options.historyTokenCap || process.env.AGENT_FENCED_TOKEN_CAP) > 0 ? Number(options.historyTokenCap || process.env.AGENT_FENCED_TOKEN_CAP) : 24000;
+  const historyTokenCap = Number(options.historyTokenCap || process.env.AGENT_FENCED_TOKEN_CAP) > 0 ? Number(options.historyTokenCap || process.env.AGENT_FENCED_TOKEN_CAP) : 116880;
   const archivePath = path.join(workDir, 'agent-history-archive.jsonl');
   const historyFile = path.join(stateDir, 'strata-fenced-history.json');
   const systemPrompt = buildStrataSystemPrompt({ workDir, historyTokenCap });
@@ -215,9 +215,9 @@ function createFencedLoop(options) {
 
   function trimHist() {
     const sizeNow = () => hist.reduce((s, m) => s + Math.ceil(String(m.content || '').length / 2.5), 0);
-    // Batch drop to 60% of cap in one operation, NOT one message per round — keeps position-0 KV prefix cache stable:
+    // Batch drop to 70% of cap in one operation, NOT one message per round — keeps position-0 KV prefix cache stable:
     if (sizeNow() <= historyTokenCap) return;
-    const targetCap = historyTokenCap * 0.6;
+    const targetCap = historyTokenCap * 0.7;
     const dropped = [];
     while (hist.length > 2 && sizeNow() > targetCap) dropped.push(hist.shift());
     if (hist.length && hist[0].role !== 'user') {
@@ -483,8 +483,15 @@ function createStrataProfile(options = {}) {
   globalThis.strata = coll.brain;
   globalThis.Root = coll.Root;
 
+  // Generous context-window-derived budgets (no small arbitrary caps): full 131072 context minus max_tokens output minus system/safety reserve:
+  const contextWindowEnv = Number(options.contextWindow || process.env.STRATA_CONTEXT_WINDOW);
+  const contextWindow = Number.isFinite(contextWindowEnv) && contextWindowEnv > 0 ? contextWindowEnv : 131072;
   const maxTokensEnv = Number(options.maxTokens || process.env.STRATA_MAX_TOKENS);
-  const maxTokens = Number.isFinite(maxTokensEnv) && maxTokensEnv > 0 ? maxTokensEnv : 4096;
+  const maxTokens = Number.isFinite(maxTokensEnv) && maxTokensEnv > 0 ? maxTokensEnv : 8192;
+  const defaultHistoryCap = Math.max(8000, contextWindow - maxTokens - 6000); // 131072 - 8192 - 6000 = 116880
+  const historyTokenCapEnv = Number(options.historyTokenCap || process.env.AGENT_FENCED_TOKEN_CAP);
+  const historyTokenCap = Number.isFinite(historyTokenCapEnv) && historyTokenCapEnv > 0 ? historyTokenCapEnv : defaultHistoryCap;
+
   const modelCaller = options.modelCaller || createHttpModelCaller(
     options.modelUrl || process.env.STRATA_URL || 'http://127.0.0.1:8095/v1/chat/completions',
     options.model || process.env.STRATA_MODEL || 'local-qwen4-q4-k-m',
@@ -495,7 +502,7 @@ function createStrataProfile(options = {}) {
   const loop = createFencedLoop({
     modelCaller, brain: coll.brain, tools, session, chatRoom, mnemonica: mnem,
     mcpBrain: options.mcpBrain || null, peers: options.peers || null,
-    workDir, stateDir, maxRounds: options.maxRounds, asyncBudgetMs: options.asyncBudgetMs, historyTokenCap: options.historyTokenCap,
+    workDir, stateDir, maxRounds: options.maxRounds, asyncBudgetMs: options.asyncBudgetMs, historyTokenCap,
     onIntermediateProse: (text) => { if (options.onOutput) options.onOutput(text, { kind: 'intermediate' }); },
     onSelfPromptReply: (text) => { if (options.onOutput) options.onOutput(text, { kind: 'self-prompt' }); },
   });

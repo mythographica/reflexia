@@ -18,8 +18,10 @@ mkdir -p "$AGENT_STATE_DIR"
 export AGENT_PROFILE="strata"
 export STRATA_URL="${STRATA_URL:-http://127.0.0.1:8095/v1/chat/completions}"
 # Bounded active prompt cap + per-request decode cap keep local prefill/decode fast (cold 96k prefill was ~26 min):
-export AGENT_FENCED_TOKEN_CAP="${AGENT_FENCED_TOKEN_CAP:-24000}"
-export STRATA_MAX_TOKENS="${STRATA_MAX_TOKENS:-4096}"
+# Budgets derived from full 131072 context window (116880 history + ~2k system + 8192 output < 131072):
+export STRATA_CONTEXT_WINDOW="${STRATA_CONTEXT_WINDOW:-131072}"
+export STRATA_MAX_TOKENS="${STRATA_MAX_TOKENS:-8192}"
+export AGENT_FENCED_TOKEN_CAP="${AGENT_FENCED_TOKEN_CAP:-116880}"
 export STRATA_MODEL="${STRATA_MODEL:-local-qwen4-q4-k-m}"
 export STRATA_API_KEY="${STRATA_API_KEY:-}"
 
