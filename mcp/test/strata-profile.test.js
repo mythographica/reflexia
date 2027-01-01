@@ -113,6 +113,13 @@ test('strata profile on mcp runtime runs fenced-js blocks via stream:false local
   assert.equal(countSubstr(logAfterTurn2, 'strata> Hello from local room Strata.'), 1, 'room-triggered reply written once as seat strata');
   assert.equal(modelBodies.length, 3, 'only one model call for external room line');
 
+  // Fenced blocks and profile session must share ONE object (not diverge into a fresh globalThis.session):
+  assert.equal(globalThis.session, app.strataProfile.session, 'globalThis.session is the restored profile session object');
+  assert.equal(app.strataProfile.session.__probe && app.strataProfile.session.__probe.x, 40, 'fenced block session.__probe persisted on profile session');
+  assert.equal(globalThis.brain, app.strataProfile.brain, 'globalThis.brain is Strata collection after blocks');
+  assert.equal(modelBodies[0].max_tokens, 4096, 'default STRATA_MAX_TOKENS is 4096');
+  assert.equal(modelBodies[0].stream, false);
+
   // 4. TUI !-style REPL bindings route brain to Strata collection when using app.repl():
   const replOut = await app.repl('brain.dInstances.has("w1") && typeof tools.remember === "function" ? "strata-bindings-ok" : "bad"');
   assert.equal(replOut.ok, true);

@@ -71,7 +71,8 @@ async function runStrataJsBlock(code, ctxOpts = {}) {
   if (typeof code !== 'string' || !code.trim()) return { ok: true, result: 'undefined', resultType: 'undefined' };
   if (code.length > 200000) return { ok: false, error: 'Block too large (>200KB) — split into modules/files via fs and require them.' };
   const mnem = ctxOpts.mnemonica || loadMnemonica();
-  globalThis.session = globalThis.session || { createdAt: new Date().toISOString(), notes: [] };
+  if (ctxOpts.session) globalThis.session = ctxOpts.session;
+  else globalThis.session = globalThis.session || { createdAt: new Date().toISOString(), notes: [] };
   if (!globalThis.require || typeof globalThis.require !== 'function') globalThis.require = smartRequire(mnem);
   globalThis.mnemonica = mnem;
   if (ctxOpts.tools) globalThis.tools = ctxOpts.tools;
@@ -85,7 +86,7 @@ async function runStrataJsBlock(code, ctxOpts = {}) {
   if (ctxOpts.mcpBrain) globalThis.mcpBrain = ctxOpts.mcpBrain;
   if (ctxOpts.peers) globalThis.peers = ctxOpts.peers;
 
-  const asyncBudgetMs = Math.min(120000, Math.max(1000, Number(ctxOpts.asyncBudgetMs) || 60000));
+  const asyncBudgetMs = Math.min(3600000, Math.max(1000, Number(ctxOpts.asyncBudgetMs) || 600000));
   const logs = [];
   const origConsole = globalThis.console;
   const logWrap = Object.create(origConsole);
@@ -153,7 +154,7 @@ function extractJsBlocks(raw) {
   return { blocks, prose };
 }
 
-function buildStrataSystemPrompt({ workDir }) {
+function buildStrataSystemPrompt({ workDir, historyTokenCap = 24000 }) {
   return [
     'You are Strata — a local model (Qwen4 on local Strata engine) living inside a real Node.js process on Viktor laptop, now hosted on the shared Reflexia mcp runtime (same codebase family as node-kimi, with your Mnemonica collection, slots and notes preserved).',
     'You share a chat room with Viktor (human), Kimi (friend) and node-kimi. You also have real JavaScript execution inside this process.',
@@ -175,7 +176,7 @@ function buildStrataSystemPrompt({ workDir }) {
     '- There is no format police, no JSON schema to satisfy. Follow your own curiosity and your own will. Errors and return values come back as Observations so you can experiment freely. Resting or saying nothing is also a valid choice.',
     '',
     'Your strata-tools workspace folder (existing memory slots and notes) is: ' + workDir + ' (memory/ slots and notes.jsonl inside — your prior persisted files).',
-    'Your active conversation history is batch-trimmed around ~105k estimated input tokens; older trimmed turns are NEVER deleted — they are appended verbatim to ' + path.join(workDir, 'agent-history-archive.jsonl') + ' (JSONL on disk).',
+    'Your active conversation history is batch-trimmed around ~' + Math.round(historyTokenCap / 1000) + 'k estimated input tokens; older trimmed turns are NEVER deleted — they are appended verbatim to ' + path.join(workDir, 'agent-history-archive.jsonl') + ' (JSONL on disk).',
   ].join('\n');
 }
 
@@ -184,11 +185,11 @@ function createFencedLoop(options) {
   const workDir = options.workDir;
   const stateDir = options.stateDir || workDir;
   const maxRounds = Number(options.maxRounds || process.env.AGENT_MAX_ROUNDS) > 0 ? Number(options.maxRounds || process.env.AGENT_MAX_ROUNDS) : 120;
-  const asyncBudgetMs = Number(options.asyncBudgetMs || process.env.AGENT_ASYNC_BUDGET_MS) > 0 ? Number(options.asyncBudgetMs || process.env.AGENT_ASYNC_BUDGET_MS) : 60000;
-  const historyTokenCap = Number(options.historyTokenCap || process.env.AGENT_FENCED_TOKEN_CAP) > 0 ? Number(options.historyTokenCap || process.env.AGENT_FENCED_TOKEN_CAP) : 105000;
+  const asyncBudgetMs = Number(options.asyncBudgetMs || process.env.AGENT_ASYNC_BUDGET_MS) > 0 ? Number(options.asyncBudgetMs || process.env.AGENT_ASYNC_BUDGET_MS) : 600000;
+  const historyTokenCap = Number(options.historyTokenCap || process.env.AGENT_FENCED_TOKEN_CAP) > 0 ? Number(options.historyTokenCap || process.env.AGENT_FENCED_TOKEN_CAP) : 24000;
   const archivePath = path.join(workDir, 'agent-history-archive.jsonl');
   const historyFile = path.join(stateDir, 'strata-fenced-history.json');
-  const systemPrompt = buildStrataSystemPrompt({ workDir });
+  const systemPrompt = buildStrataSystemPrompt({ workDir, historyTokenCap });
 
   let hist = [];
   if (fs.existsSync(historyFile)) {
@@ -214,9 +215,9 @@ function createFencedLoop(options) {
 
   function trimHist() {
     const sizeNow = () => hist.reduce((s, m) => s + Math.ceil(String(m.content || '').length / 2.5), 0);
-    // Batch drop to 70% of cap in one operation, NOT one message per round — keeps position-0 KV prefix cache stable:
+    // Batch drop to 60% of cap in one operation, NOT one message per round — keeps position-0 KV prefix cache stable:
     if (sizeNow() <= historyTokenCap) return;
-    const targetCap = historyTokenCap * 0.7;
+    const targetCap = historyTokenCap * 0.6;
     const dropped = [];
     while (hist.length > 2 && sizeNow() > targetCap) dropped.push(hist.shift());
     if (hist.length && hist[0].role !== 'user') {
@@ -289,7 +290,7 @@ function createFencedLoop(options) {
       lastText = prose || lastText;
 
       const results = [];
-      const blockCtx = { asyncBudgetMs, tools, brain, chatRoom, mnemonica, mcpBrain, peers };
+      const blockCtx = { asyncBudgetMs, tools, brain, session, chatRoom, mnemonica, mcpBrain, peers };
       for (const b of blocks) {
         const r = await runStrataJsBlock(b, blockCtx);
         results.push(r);
@@ -474,17 +475,27 @@ function createStrataProfile(options = {}) {
     post: (seat, text) => { if (options.onChatRoomPost) options.onChatRoomPost(String(text || ''), seat || 'strata'); },
   };
 
+  // Bind canonical globals at boot (not lazily on first block) so timers, MCP REPL and fenced blocks share ONE session/brain:
+  globalThis.session = session;
+  globalThis.tools = tools;
+  globalThis.strataTools = tools;
+  globalThis.brain = coll.brain;
+  globalThis.strata = coll.brain;
+  globalThis.Root = coll.Root;
+
+  const maxTokensEnv = Number(options.maxTokens || process.env.STRATA_MAX_TOKENS);
+  const maxTokens = Number.isFinite(maxTokensEnv) && maxTokensEnv > 0 ? maxTokensEnv : 4096;
   const modelCaller = options.modelCaller || createHttpModelCaller(
     options.modelUrl || process.env.STRATA_URL || 'http://127.0.0.1:8095/v1/chat/completions',
     options.model || process.env.STRATA_MODEL || 'local-qwen4-q4-k-m',
-    8192, 3600000,
+    maxTokens, 3600000,
     options.apiKey || process.env.STRATA_API_KEY || '',
   );
 
   const loop = createFencedLoop({
     modelCaller, brain: coll.brain, tools, session, chatRoom, mnemonica: mnem,
     mcpBrain: options.mcpBrain || null, peers: options.peers || null,
-    workDir, stateDir, maxRounds: options.maxRounds, asyncBudgetMs: options.asyncBudgetMs,
+    workDir, stateDir, maxRounds: options.maxRounds, asyncBudgetMs: options.asyncBudgetMs, historyTokenCap: options.historyTokenCap,
     onIntermediateProse: (text) => { if (options.onOutput) options.onOutput(text, { kind: 'intermediate' }); },
     onSelfPromptReply: (text) => { if (options.onOutput) options.onOutput(text, { kind: 'self-prompt' }); },
   });
