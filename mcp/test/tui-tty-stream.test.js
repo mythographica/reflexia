@@ -43,6 +43,13 @@ function createFakeTtyScreen() {
           const params = m[1];
           const cmd = m[2];
           if (cmd === 'G') { curCol = Math.max(0, (parseInt(params.split(';')[0], 10) || 1) - 1); }
+          else if (cmd === 'A') { curLine = Math.max(0, curLine - (parseInt(params, 10) || 1)); }
+          else if (cmd === 'B') { curLine += (parseInt(params, 10) || 1); ensureLine(curLine); }
+          else if (cmd === 'J') {
+            const mode = parseInt(params || '0', 10) || 0;
+            ensureLine(curLine);
+            if (mode === 0) { lines[curLine] = lines[curLine].slice(0, curCol); lines.length = curLine + 1; }
+          }
           else if (cmd === 'K') {
             const dir = parseInt(params || '0', 10) || 0;
             ensureLine(curLine);
@@ -119,12 +126,12 @@ test('real TTY stream path renders streamed tokens inline without erasing them (
 
   assert.equal(app.tui.isTty, true, 'TUI is in real TTY mode');
 
-  input.write('hi there\n');
+  input.write('hi there\r'); // raw-mode terminal Enter sends CR (\r)
   await waitFor(() => term.text().includes('agent> Hello there, Viktor.'), 5000, 'second-step streamed answer visible');
   const s1 = term.text();
   assert.ok(s1.includes('agent> Checking tools...'), 'first-step streamed text survived subsequent clearPromptLine/tool lines');
 
-  input.write('again\n');
+  input.write('again\r');
   await waitFor(() => term.text().includes('agent> Plain non-stream answer.'), 5000, 'non-streamed answer visible');
   assert.equal(countOccurrences(term.text(), 'Plain non-stream answer.'), 1, 'non-streamed text printed exactly once');
 

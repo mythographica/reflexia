@@ -185,8 +185,32 @@ function createAgentLoop(options) {
     } catch (e) { onEvent({ kind: 'error', error: 'history save: ' + e.message }); }
   }
 
+  function msgContentSize(m) {
+    if (typeof m.content === 'string') return m.content.length;
+    if (Array.isArray(m.content)) return JSON.stringify(m.content).length;
+    return m.content ? String(m.content).length : 0;
+  }
+
+  // Bound token/bandwidth growth: keep image_url blocks only on the most recent keepLast image-bearing user messages;
+  // older ones are replaced with a short text placeholder (prevents re-uploading MB of base64 on every step forever):
+  function pruneOldImages(keepLast = 2) {
+    const imgMsgs = [];
+    for (const m of history) {
+      if (m.role === 'user' && Array.isArray(m.content) && m.content.some(b => b && b.type === 'image_url')) imgMsgs.push(m);
+    }
+    if (imgMsgs.length <= keepLast) return false;
+    const keepSet = new Set(imgMsgs.slice(-keepLast));
+    let changed = false;
+    for (const m of imgMsgs) {
+      if (keepSet.has(m)) continue;
+      m.content = m.content.map(b => b && b.type === 'image_url' ? { type: 'text', text: '[earlier image omitted from context to bound payload]' } : b);
+      changed = true;
+    }
+    return changed;
+  }
+
   function trimHistoryInBatch() {
-    const sizeNow = () => history.reduce((s, m) => s + String(m.content || '').length + JSON.stringify(m.tool_calls || '').length, 0);
+    const sizeNow = () => history.reduce((s, m) => s + msgContentSize(m) + JSON.stringify(m.tool_calls || '').length, 0);
     if (sizeNow() <= historyCharCap) return;
     // Batch drop down to 70% of cap (avoid shifting 1 message per step and busting KV cache).
     const target = historyCharCap * 0.7;
@@ -210,6 +234,8 @@ function createAgentLoop(options) {
       'Store durable insights as Mnemonica notes with `memory_note` (they survive context compaction). Use `run_js` or `add_type_method` to inspect and extend your own structures directly.',
       'Model roles: you think via your model. Optional Jev models are for priority choices (not installed unless configured); Qwen/Z.ai are image/tooling models if bridged.',
       'Be honest about what is verified vs assumed; keep turns focused and do not loop on empty words. Measure real time and results.',
+      'Operator conversation vs work: when the operator states a TUI feature wish (e.g. multiline input, image paste) that belongs to your host TUI code or harness, answer concisely and ask/propose before launching shell spelunking — do NOT spend many steps reverse-engineering binaries, keymaps or other agents\' private session directories/logs (~/.kimi-code/sessions, other agents\' media) on your own initiative.',
+      'If the operator pastes or attaches an image, it arrives as image_url blocks in your user message (you have image_in vision capability).',
     ];
     const facets = brain.promptFacetsText();
     if (facets) base.push('\nYour self-evolved behavioral facets:\n' + facets);
@@ -260,13 +286,25 @@ function createAgentLoop(options) {
     return [{ role: 'system', content: buildSystemPrompt() }].concat(history);
   }
 
-  async function runTurnInner(userText, origin = 'user') {
+  async function runTurnInner(userText, origin = 'user', images = []) {
     const controller = new AbortController();
     activeAbort = controller;
     busy = true;
     const signal = controller.signal;
 
-    history.push({ role: origin === 'user' ? 'user' : 'user', content: userText });
+    const textPart = String(userText || '');
+    let userContent = textPart;
+    if (Array.isArray(images) && images.length) {
+      userContent = [];
+      if (textPart) userContent.push({ type: 'text', text: textPart });
+      for (const im of images) {
+        if (im && typeof im.dataUrl === 'string' && im.dataUrl.startsWith('data:image/')) {
+          userContent.push({ type: 'image_url', image_url: { url: im.dataUrl } });
+        }
+      }
+      if (!userContent.length) userContent = textPart;
+    }
+    history.push({ role: 'user', content: userContent });
     let lastContent = '';
     let stepsDone = 0;
     let stoppedEarly = false;
@@ -275,6 +313,7 @@ function createAgentLoop(options) {
       for (let step = 1; step <= maxSteps; step++) {
         if (signal.aborted) { stoppedEarly = true; break; }
         stepsDone = step;
+        if (pruneOldImages(2)) saveHistory();
         trimHistoryInBatch();
         onEvent({ kind: 'model-step', step });
 
@@ -333,8 +372,8 @@ function createAgentLoop(options) {
   }
 
   const api = {
-    runTurn(userText, origin = 'user') {
-      const next = turnChain.then(() => runTurnInner(String(userText), origin));
+    runTurn(userText, origin = 'user', images = []) {
+      const next = turnChain.then(() => runTurnInner(String(userText || ''), origin, images));
       turnChain = next.catch(() => {});
       return next;
     },

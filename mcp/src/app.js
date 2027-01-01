@@ -16,6 +16,13 @@ const BANNER_HELP = [
   '  /mcp               show MCP endpoint URL and tool count (tools load dynamically via tools/list_changed)',
   '  /3d  or  /3d open  show (or open in browser) embedded Mnemographica 3D graph URL of this live brain',
   '  /stats             status of agent, brain, model endpoint, peers',
+  '  /image <path>      attach an image file (PNG/JPEG/WebP/GIF) to send with your next message',
+  '',
+  'Typing keys (interactive terminal):',
+  '  Enter              submit whole message (including multi-line draft or pasted block)',
+  '  Ctrl+J / Alt+Enter insert newline into draft WITHOUT submitting (Shift+Enter where terminal supports)',
+  '  Ctrl+V             paste image from clipboard (attaches [Image #N]) or paste text from clipboard',
+  '  Multi-line paste   pasting text with newlines inserts lines into draft, never fires per-line turns',
   '  /seat <self|k185|strata>  set where plain typed messages go (default: self = local agent model)',
   '  @k185 <text>       send directly to k185 on chat_3 (bypasses local model)',
   '  @strata <text>     send directly to local Strata room',
@@ -118,10 +125,11 @@ async function createApp(options = {}) {
     onEvent: emitEvent,
   });
 
-  async function runUserText(text, fromMcp = false) {
+  async function runUserText(text, fromMcp = false, images = []) {
+    const hasImages = Array.isArray(images) && images.length > 0;
     const clean = String(text || '').trim();
-    if (!clean) return { ok: false, replyText: 'Empty input' };
-    const r = await agent.runTurn(clean);
+    if (!clean && !hasImages) return { ok: false, replyText: 'Empty input' };
+    const r = await agent.runTurn(clean, 'user', hasImages ? images : []);
     return r;
   }
 
@@ -216,9 +224,16 @@ async function createApp(options = {}) {
       output: options.output || process.stdout,
       ansi: options.ansi,
       prompt: options.prompt || 'you> ',
-      onLine: async (line) => {
+      imagesDir: options.imagesDir || require('node:path').join(stateDir, 'images'),
+      clipboardReader: options.clipboardReader,
+      onInterrupt: () => {
+        if (agent.busy) { agent.stop(); if (tui) tui.info('Interrupt sent to current model turn (Ctrl+C).'); }
+        else if (tui) tui.info('Type /quit to exit (Ctrl+C clears a non-empty draft).');
+      },
+      onLine: async (line, images = []) => {
         const text = String(line || '').trim();
-        if (!text) return;
+        const hasImages = Array.isArray(images) && images.length > 0;
+        if (!text && !hasImages) return;
         if (text.startsWith('/')) {
           const parts = text.slice(1).split(/\s+/);
           const cmd = parts[0].toLowerCase();
@@ -263,6 +278,18 @@ async function createApp(options = {}) {
             tui.info(JSON.stringify({ busy: agent.busy, brain: brain.stats(), peers: peers.status(), model: { url: modelClient.url, model: modelClient.model }, mcpUrl: mcpServer.url }, null, 2));
             return;
           }
+          if (cmd === 'image') {
+            if (!rest) {
+              const pend = (tui && tui.pendingImages) || [];
+              if (!pend.length) tui.info('Usage: /image <path-to-image.png> (or Ctrl+V with an image on clipboard). No images attached yet.');
+              else for (const im of pend) tui.info('  ' + im.label + ' -> ' + (im.path || 'clipboard') + ' (' + im.bytes + ' bytes, ' + im.mimeType + ')');
+              return;
+            }
+            const r = tui.attachImageFile(rest);
+            if (r.ok) tui.info('Attached ' + r.label + ' (' + r.bytes + ' bytes) from ' + r.path + ' — will be included in your next message to the local agent.');
+            else tui.error('Image attach failed: ' + r.error);
+            return;
+          }
           if (cmd === 'seat') {
             const s = parts[1];
             if (!['self', 'k185', 'strata'].includes(s)) { tui.error('Usage: /seat self | k185 | strata'); return; }
@@ -288,28 +315,32 @@ async function createApp(options = {}) {
           return;
         }
         if (text.startsWith('@k185 ')) {
+          if (hasImages) tui.info('(note: chat_3 peer transport is text-only — images not forwarded to peers)');
           try { await peers.sendChat3(text.slice(6)); tui.peer('-> k185 (' + (chatPeerLabel()) + '): ' + text.slice(6)); }
           catch (e) { tui.error('chat_3 send failed: ' + e.message); }
           return;
         }
         if (text.startsWith('@strata ')) {
+          if (hasImages) tui.info('(note: local chat log peer transport is text-only — images not forwarded to peers)');
           try { peers.sendStrata(text.slice(8)); tui.peer('-> strata: ' + text.slice(8)); }
           catch (e) { tui.error('strata send failed: ' + e.message); }
           return;
         }
 
         if (defaultSeat === 'k185') {
+          if (hasImages) tui.info('(note: chat_3 peer transport is text-only — images not forwarded to peers)');
           try { await peers.sendChat3(text); tui.peer('-> k185: ' + text); } catch (e) { tui.error(e.message); }
           return;
         }
         if (defaultSeat === 'strata') {
+          if (hasImages) tui.info('(note: local chat log peer transport is text-only — images not forwarded to peers)');
           try { peers.sendStrata(text); tui.peer('-> strata: ' + text); } catch (e) { tui.error(e.message); }
           return;
         }
 
-        // Default: local agent model turn (user line already echoed by terminal TUI readline in TTY; in piped mode print it for transcript clarity):
-        if (!tui || !tui.isTty) tui.user('you> ' + text);
-        try { await runUserText(text, false); }
+        // Default: local agent model turn (TTY editor echoes submitted block into scrollback; piped mode prints for transcript clarity):
+        if (!tui || !tui.isTty) tui.user('you> ' + (hasImages ? '[' + images.length + ' image(s)] ' : '') + text);
+        try { await runUserText(text, false, hasImages ? images : []); }
         catch (e) { tui.error('turn error: ' + e.message); }
       },
       onClose: async () => {
