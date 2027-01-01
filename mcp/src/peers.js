@@ -132,6 +132,7 @@ function createPeers(options = {}) {
       hasToken: Boolean(getToken(conn)),
       tokenSource: tokenSource(conn),
       seat: conn.seat || chatSeat,
+      wake: conn.wake || 'mention',
       pollMs: conn.pollMs,
       inboxCount: conn.inbox.length,
       lastPollAt: conn.lastPollAt || null,
@@ -146,7 +147,7 @@ function createPeers(options = {}) {
       const list = Array.from(conns.values()).map(c => ({
         name: c.name, type: c.type, url: c.url || undefined, logPath: c.logPath || undefined,
         tokenFile: c.tokenFile || undefined, tokenEnv: c.tokenEnv || undefined,
-        seat: c.seat || undefined, pollMs: c.pollMs, enabled: c.enabled,
+        seat: c.seat || undefined, wake: c.wake || 'mention', pollMs: c.pollMs, enabled: c.enabled,
       }));
       const tmp = configPath + '.tmp';
       fs.writeFileSync(tmp, JSON.stringify({ version: 1, tombstones: Array.from(tombstones), connections: list }, null, 2), 'utf8');
@@ -325,6 +326,7 @@ function createPeers(options = {}) {
       tokenFile: cfg.tokenFile !== undefined ? String(cfg.tokenFile || '') : (prev ? prev.tokenFile : ''),
       tokenEnv: cfg.tokenEnv !== undefined ? String(cfg.tokenEnv || '') : (prev ? prev.tokenEnv : ''),
       seat: cfg.seat !== undefined ? String(cfg.seat || '') : (prev ? prev.seat : ''),
+      wake: ['mention', 'all', 'off'].includes(String(cfg.wake || '')) ? String(cfg.wake) : (prev ? (prev.wake || 'mention') : 'mention'),
       pollMs: Number(cfg.pollMs) > 0 ? Number(cfg.pollMs) : (prev ? prev.pollMs : (type === 'chat3' ? 3000 : 700)),
       enabled: cfg.enabled !== undefined ? Boolean(cfg.enabled) : (prev ? prev.enabled : true),
       offset: prev && prev.type === type ? prev.offset : 0,
@@ -396,7 +398,7 @@ function createPeers(options = {}) {
           name: s.name, type: s.type === 'chat3' ? 'chat3' : 'chatlog',
           url: s.url || '', logPath: s.logPath || '',
           tokenFile: s.tokenFile || '', tokenEnv: s.tokenEnv || '',
-          seat: s.seat || '', pollMs: Number(s.pollMs) || (s.type === 'chat3' ? 3000 : 700),
+          seat: s.seat || '', wake: ['mention', 'all', 'off'].includes(s.wake) ? s.wake : 'mention', pollMs: Number(s.pollMs) || (s.type === 'chat3' ? 3000 : 700),
           enabled: s.enabled !== false,
           offset: 0, inbox: [], lastPollAt: null, lastError: null,
         });
@@ -470,6 +472,9 @@ function createPeers(options = {}) {
       const body = ('**' + useSeat + ':** ' + clean + '\n').replace(/\n+/g, '\n');
       const res = await httpJson('POST', conn.url, chat3Headers(conn), body, 15000);
       if (![200, 201, 204].includes(res.status)) throw new Error('chat_3 post HTTP ' + res.status + ': ' + res.text.slice(0, 160));
+      // Advance poller byte cursor to server-returned next offset so our own post is not re-fetched/echoed as incoming:
+      const nextH = res.headers && res.headers['x-next-offset'];
+      if (nextH !== undefined && nextH !== null && nextH !== '' && Number.isFinite(Number(nextH))) conn.offset = Number(nextH);
       return { ok: true, target: conn.name, status: res.status };
     },
 

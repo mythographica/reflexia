@@ -140,6 +140,7 @@ const BUILTIN_SPECS = [
         seat: { type: 'string', description: 'Sender seat name for this connection (default: operator seat)' },
         pollMs: { type: 'number' },
         enabled: { type: 'boolean' },
+        wake: { type: 'string', enum: ['mention', 'all', 'off'], description: 'Auto-wake on incoming messages: "mention" (default — only @<seat> of this connection or agentSeat), "all", or "off"' },
         probe: { type: 'boolean' },
       },
     },
@@ -270,7 +271,8 @@ function createAgentLoop(options) {
       'Be honest about what is verified vs assumed; keep turns focused and do not loop on empty words. Measure real time and results. There is NO artificial step ceiling on your turns — keep building and verifying for as many steps as real work takes; turns end when you finish, when the operator interrupts, or on real failure loops (repeated identical failing tool calls are stopped by a circuit breaker so avoid repeating identical errors — change approach instead).',
       'Operator conversation vs work: when the operator states a TUI feature wish (e.g. multiline input, image paste) that belongs to your host TUI code or harness, answer concisely and ask/propose before launching shell spelunking — do NOT spend many steps reverse-engineering binaries, keymaps or other agents\' private session directories/logs (~/.kimi-code/sessions, other agents\' media) on your own initiative.',
       'If the operator pastes or attaches an image, it arrives as image_url blocks in your user message (you have image_in vision capability).',
-      'Chat rooms are runtime-configurable via `chat_connections` (list/connect/remove/enable/disable/probe) — adding or repointing a chat3 HTTPS room or local chatlog file NEVER requires a restart. `read_peer` (especially with history:true) lets you investigate what is actually being said in a room or file and ground your answers in real chat context before replying; use `chat_peer` with any connection name to send.',
+      'Chat rooms are runtime-configurable via `chat_connections` (list/connect/remove/enable/disable/probe, plus per-connection `wake`: "mention"|"all"|"off") — adding or repointing a chat3 HTTPS room or local chatlog file NEVER requires a restart. `read_peer` (especially with history:true) lets you investigate what is actually being said in a room or file and ground your answers in real chat context before replying; use `chat_peer` with any connection name to send.',
+      'Auto-wake turns arrive prefixed `[Auto-wake from chat room connection ...]` when someone mentions your seat in a connected room: their returned reply text is posted back to that room automatically for you, so do NOT also call chat_peer to resend the same reply. Cooldown/hourly floors bound auto-wakes; messages arriving during cooldown coalesce into one later turn.',
     ];
     const facets = brain.promptFacetsText();
     if (facets) base.push('\nYour self-evolved behavioral facets:\n' + facets);

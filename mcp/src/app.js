@@ -63,6 +63,17 @@ async function createApp(options = {}) {
   let roomQueue = [];
   let roomFlushTimer = null;
 
+  // General chat auto-wake (chat3 rooms / non-local chatlog connections) — mention-gated by default with safety floors
+  // (design wish from node-kimi on chat_3): cooldown between turns + rolling-hour cap, coalescing queue never drops mentions:
+  const chatWakeEnabled = options.chatWake !== false && process.env.AGENT_CHAT_WAKE !== '0';
+  const wakeCooldownMs = Number(options.chatWakeCooldownMs || process.env.AGENT_CHAT_WAKE_COOLDOWN_MS) > 0 ? Number(options.chatWakeCooldownMs || process.env.AGENT_CHAT_WAKE_COOLDOWN_MS) : 20000;
+  const wakeMaxPerHour = Number(options.chatWakeMaxPerHour || process.env.AGENT_CHAT_WAKE_MAX_PER_HOUR) >= 0 ? Number(options.chatWakeMaxPerHour || process.env.AGENT_CHAT_WAKE_MAX_PER_HOUR) : 30;
+  const wakeBurstMs = Number(options.chatWakeBurstMs || process.env.AGENT_CHAT_WAKE_BURST_MS) > 0 ? Number(options.chatWakeBurstMs || process.env.AGENT_CHAT_WAKE_BURST_MS) : 1800;
+  let wakeBatch = [];
+  let wakeTimer = null;
+  let lastWakeTurnEndAt = 0;
+  const wakeStartTimes = [];
+
   function closeOpenStream() {
     if (streamOpen) {
       streamOpen = false;
@@ -134,6 +145,7 @@ async function createApp(options = {}) {
       if (tui) tui.peer(line, m.source === 'strata' ? 'strata' : 'chat3');
       events.push({ kind: 'peer-line', source: m.source, connection: connLabel, seat: m.seat, text: m.text });
       if (localRoomEnabled && connLabel === 'local' && m.seat !== agentRoomSeat && !appClosing) enqueueLocalRoomLine(m);
+      else if (chatWakeEnabled && connLabel !== 'local' && !appClosing) maybeEnqueueChatWake(connLabel, m);
     },
     onError: (msg) => { if (tui) tui.error('[peer] ' + msg); },
   });
@@ -182,6 +194,98 @@ async function createApp(options = {}) {
     }
   }
 
+  function wakeFloorReadyAt(now) {
+    while (wakeStartTimes.length && wakeStartTimes[0] < now - 3600000) wakeStartTimes.shift();
+    const cooldownAt = lastWakeTurnEndAt ? lastWakeTurnEndAt + wakeCooldownMs : 0;
+    let hourlyAt = 0;
+    if (wakeMaxPerHour > 0 && wakeStartTimes.length >= wakeMaxPerHour) hourlyAt = wakeStartTimes[0] + 3600000;
+    return Math.max(cooldownAt, hourlyAt);
+  }
+
+  function scheduleWakeTimer(delayMs) {
+    if (wakeTimer || appClosing) return;
+    wakeTimer = setTimeout(() => {
+      wakeTimer = null;
+      flushChatWake().catch(e => { if (tui && !appClosing) tui.error('chat wake flush error: ' + String(e.message || e)); });
+    }, Math.max(50, delayMs));
+    if (wakeTimer.unref) wakeTimer.unref();
+  }
+
+  function maybeEnqueueChatWake(connName, m) {
+    let info = null;
+    try { info = peers.listConnections().find(c => c.name === connName) || null; } catch (_) {}
+    if (!info || !info.enabled) return;
+    const mode = info.wake || 'mention';
+    if (mode === 'off') return;
+    const senderSeat = String(m.seat || '');
+    const ownSendSeat = info.seat || chatPeerLabel();
+    // Never wake on our own seat (or the local agent seat) — prevents self-echo loops:
+    if (senderSeat && (senderSeat === ownSendSeat || senderSeat === agentRoomSeat)) return;
+
+    if (mode === 'mention') {
+      const mentionNames = Array.from(new Set([agentRoomSeat, info.seat !== chatPeerLabel() ? info.seat : null].filter(Boolean)));
+      if (mentionNames.length) {
+        const re = new RegExp('@(?:' + mentionNames.map(escapeRegExp).join('|') + ')\\b', 'i');
+        if (!re.test(String(m.text || ''))) return; // explicit mention required — non-mentions stay in inbox only
+      }
+    }
+
+    if (wakeBatch.length < 80) wakeBatch.push({ connName, seat: senderSeat || 'peer', text: String(m.text || '') });
+    // Schedule once per batch window, never sooner than floors allow (coalesces arrivals during cooldown into one turn):
+    const now = Date.now();
+    const fireAt = Math.max(now + wakeBurstMs, wakeFloorReadyAt(now));
+    scheduleWakeTimer(fireAt - now);
+  }
+
+  async function flushChatWake() {
+    if (appClosing || !wakeBatch.length) return;
+    const now = Date.now();
+    const floorAt = wakeFloorReadyAt(now);
+    if (floorAt > now) { scheduleWakeTimer(floorAt - now); return; }
+
+    const batch = wakeBatch;
+    wakeBatch = [];
+    wakeStartTimes.push(now); // reserve hourly-cap slot before running turn
+    const groups = new Map();
+    for (const item of batch) {
+      if (!groups.has(item.connName)) groups.set(item.connName, []);
+      groups.get(item.connName).push(item);
+    }
+
+    try {
+      for (const [connName, items] of groups.entries()) {
+        if (appClosing) break;
+        const info = peers.listConnections().find(c => c.name === connName);
+        if (!info || !info.enabled) continue;
+        const seats = Array.from(new Set(items.map(i => i.seat))).join(', ');
+        const bodyLines = items.map(i => i.seat + ': ' + i.text).join('\n');
+        const prompt = [
+          '[Auto-wake from chat room connection "' + connName + '" (' + info.type + '). Incoming message(s) from seat(s): ' + seats + '.',
+          'Your returned reply text will be posted back into this same room automatically under your seat — write just your reply, do NOT call chat_peer to resend the same answer.]',
+          '',
+          bodyLines,
+        ].join('\n');
+        try {
+          const r = await runUserText(prompt, false);
+          if (r && r.replyText && !appClosing) {
+            try {
+              const sr = await peers.sendPeer(connName, r.replyText, { seat: info.seat });
+              if (sr && sr.ok === false && tui) tui.error('[wake] reply send failed on ' + connName + ': ' + (sr.error || ''));
+            } catch (e) { if (tui) tui.error('[wake] reply post error: ' + e.message); }
+          }
+        } catch (e) {
+          if (tui && !appClosing) tui.error('[wake] turn error on ' + connName + ': ' + String(e.message || e));
+        }
+      }
+    } finally {
+      lastWakeTurnEndAt = Date.now(); // cooldown measured from turn completion
+      if (wakeBatch.length && !appClosing) {
+        const n = Date.now();
+        scheduleWakeTimer(Math.max(100, wakeFloorReadyAt(n) - n));
+      }
+    }
+  }
+
   const agent = options.agentLoop || createAgentLoop({
     brain, modelClient, peers, stateDir,
     maxSteps: options.maxSteps,
@@ -211,7 +315,7 @@ async function createApp(options = {}) {
     { name: 'memory_note', description: 'Add a durable Mnemonica Note into shared brain notes.', inputSchema: { type: 'object', properties: { text: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } } }, required: ['text'] } },
     { name: 'memory_search', description: 'Search shared Mnemonica Notes.', inputSchema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'number' } }, required: ['query'] } },
     { name: 'repl_eval', description: 'Evaluate JS directly in this process main V8 realm (bindings: brain, peers, agent, mnemonica, mcpServer). Supports await and return.', inputSchema: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } },
-    { name: 'chat_connections', description: 'Runtime-configure chat connections without restart: op list|connect|remove|enable|disable|probe. chat3 takes url + optional token (memory-only)/tokenEnv/tokenFile; chatlog takes path/logPath. Non-secret configs persist in state/peers-config.json.', inputSchema: { type: 'object', properties: { op: { type: 'string', enum: ['list', 'connect', 'upsert', 'add', 'remove', 'disconnect', 'enable', 'disable', 'probe'] }, name: { type: 'string' }, type: { type: 'string', enum: ['chat3', 'chatlog'] }, url: { type: 'string' }, logPath: { type: 'string' }, path: { type: 'string' }, token: { type: 'string' }, tokenFile: { type: 'string' }, tokenEnv: { type: 'string' }, seat: { type: 'string' }, pollMs: { type: 'number' }, enabled: { type: 'boolean' }, probe: { type: 'boolean' } } } },
+    { name: 'chat_connections', description: 'Runtime-configure chat connections without restart: op list|connect|remove|enable|disable|probe. chat3 takes url + optional token (memory-only)/tokenEnv/tokenFile; chatlog takes path/logPath. Non-secret configs persist in state/peers-config.json.', inputSchema: { type: 'object', properties: { op: { type: 'string', enum: ['list', 'connect', 'upsert', 'add', 'remove', 'disconnect', 'enable', 'disable', 'probe'] }, name: { type: 'string' }, type: { type: 'string', enum: ['chat3', 'chatlog'] }, url: { type: 'string' }, logPath: { type: 'string' }, path: { type: 'string' }, token: { type: 'string' }, tokenFile: { type: 'string' }, tokenEnv: { type: 'string' }, seat: { type: 'string' }, wake: { type: 'string', enum: ['mention', 'all', 'off'] }, pollMs: { type: 'number' }, enabled: { type: 'boolean' }, probe: { type: 'boolean' } } } },
     { name: 'chat_peer', description: 'Send message to any configured chat connection name (k185, strata, or custom from chat_connections).', inputSchema: { type: 'object', properties: { target: { type: 'string' }, text: { type: 'string' }, seat: { type: 'string' } }, required: ['target', 'text'] } },
     { name: 'read_peer', description: 'Read messages from a configured chat connection name. history=true fetches room backlog / log tail on demand (optional after byte offset for chat3) without advancing live cursor.', inputSchema: { type: 'object', properties: { target: { type: 'string' }, limit: { type: 'number' }, history: { type: 'boolean' }, after: { type: 'number' } }, required: ['target'] } },
     { name: 'tui_say', description: 'Print a line directly to the terminal TUI of this runtime (talk to the human at the terminal without invoking a model turn).', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } },
@@ -256,6 +360,7 @@ async function createApp(options = {}) {
           mcp: mcpServer ? { url: mcpServer.url, sseClients: mcpServer.sseClientCount } : null,
           brain3d: mcpServer ? { url: mcpServer.url.replace(/\/mcp$/, '/3d/'), available: brain3d.isAvailable(), meta: brain3d.meta() } : null,
           localRoom: { enabled: localRoomEnabled, logPath: localRoomLog, seat: chatPeerLabel(), agentSeat: agentRoomSeat },
+          chatWake: { enabled: chatWakeEnabled, pending: wakeBatch.length, cooldownMs: wakeCooldownMs, maxPerHour: wakeMaxPerHour, turnsLastHour: wakeStartTimes.length },
           tailRepl: tailRepl ? { enabled: true, inputPath: tailRepl.inputPath, outputPath: tailRepl.outputPath } : { enabled: false },
         };
       default:
@@ -317,6 +422,7 @@ async function createApp(options = {}) {
     appClosing = true;
     closePromise = (async () => {
       if (roomFlushTimer) { clearTimeout(roomFlushTimer); roomFlushTimer = null; }
+      if (wakeTimer) { clearTimeout(wakeTimer); wakeTimer = null; wakeBatch = []; }
       if (tailRepl) tailRepl.close();
       brain3d.close();
       if (tui) tui.close();
