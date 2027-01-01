@@ -540,7 +540,11 @@ async function createApp(options = {}) {
         }
 
         if (text.startsWith('!')) {
+          // SECURITY BOUNDARY: `!` main-realm JS REPL and `/` commands above exist ONLY in this local terminal keyboard
+          // handler. External chat lines (peers/local room poller, chatWake, read_peer) NEVER pass through this function —
+          // they are handled as plain chat/model input via runUserText or tui.peer so chat senders cannot run `!` JS or `/quit`.
           const r = await doRepl(text.slice(1));
+          brain.journalEntry({ op: 'replEval', origin: 'tui-keyboard', code: text.slice(1, 2000), ok: r.ok, durationMs: r.durationMs });
           if (r.ok) tui.info(r.result); else tui.error(r.error);
           return;
         }

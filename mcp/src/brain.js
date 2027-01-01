@@ -360,6 +360,12 @@ function createBrain(options = {}) {
       return { toolsCount: handlers.size, totalToolVersions: liveToolInstances.length, notesCount: noteInstances.length, promptFacetsCount: Object.keys(promptFacets).length };
     },
 
+    // Append-only audit journal for tool executions and external runtime events (survives /clear and history trim):
+    journalEntry(entry) {
+      appendJournal(entry && typeof entry === 'object' ? entry : { op: 'event', value: String(entry) });
+      return { ok: true };
+    },
+
     // Read-only snapshot for Mnemographica .tactica export: field/method NAMES and instance IDs only —
     // never field values (note text) or handler source code (privacy-by-design exporter contract).
     graphSnapshot() {

@@ -327,7 +327,7 @@ Incoming messages on connections other than the built-in local room (`local` has
 - **Tool execution safety:** `brain.executeTool` validates args against JSON Schema (types, required fields, enums, nested arrays/objects) *before* running the handler. Tool results entering model history go through a cycle-safe serializer that also stringifies functions as placeholders (prevents circular-object crashes and raw Mnemosyne handle leakage). `run_js` strips the raw value reference from its return into tool history.
 - **Persistence:** `AGENT_STATE_DIR` holds:
   - `brain-state.json` — atomic write (`tmp` + `rename`) of tools, last 500 notes, dynamic methods and prompt facets.
-  - `journal.jsonl` — append-only audit log of promotions, rejections, removals, method/facet changes and restores.
+  - `journal.jsonl` — append-only audit log of promotions, rejections, removals, method/facet changes and restores — **plus every model tool invocation** (`{ op: "toolCall", origin: "local-model", toolCallId, name, ok, durationMs, args, error? }`) and TUI `!` evaluations (`{ op: "replEval", origin: "tui-keyboard", ... }`). Tool-call records are written **before** pushing results to conversation history and survive `/clear`, history trims and restarts; image `data:image/...` base64 payloads in `args` are elided (`[image data URL omitted, N chars]`) and args capped so journal never bloats with base64.
   - `conversation.json` — last 200 chat messages.
 
 ### Built-in tools available to the local model
@@ -356,6 +356,8 @@ Mnemographica's real Three.js 3D webview is **embedded directly into the same pr
 
 ## Trust boundary (read before pointing at untrusted endpoints)
 
+- **Local keyboard vs chat room command boundary (non-negotiable):** `!js` main-realm REPL and `/` slash commands (`/quit`, `/clear`, `/seat`, `/image`, …) are handled **only** inside the local TUI `onLine` handler that receives operator keystrokes from stdin (`src/app.js`, marked with `SECURITY BOUNDARY` comment). Lines arriving from external chat rooms (local room poller `onLine` events, `chatWake` mention wake turns, `read_peer` results, `bin/say` posts) **never** pass through that handler — they are either displayed via `tui.peer` or sent to the model as plain text prompts via `runUserText` (`agent.runTurn`). Therefore a message posted into `room.chat.log` like `!process.exit()` or `/quit` is **never** evaluated or executed by the host — verified by tests posting both from `kimi>` and `viktor>` seats and asserting no global side effect and HTTP `/health` still `200` afterwards. (Direct model `run_js` or `sh` tools, if model chooses to call them itself, remain governed by model tools policy and `AGENT_ALLOW_SHELL`.)
+
 This runtime intentionally mirrors `strata-loop` privilege, **not** k185's container worker sandbox:
 
 - `run_js`, `repl_eval`, `!<code>` and all self-authored tool handlers execute **directly in the main Node V8 thread** with full local user privileges (`require`, `fs`, `process`, child processes, network, timers).
@@ -372,7 +374,7 @@ cd mcp
 npm test
 ```
 
-Verified on Node `v22.23.2`: **19 tests, 19 pass, 0 fail, 0 skipped** (14 test files) when a built sibling `mnemographica` checkout is present (`node --test`, **~8.6s TAP duration**, clean exit — all servers/watchers closed cleanly so no lingering processes or timers; wall time includes real external `bin/next` watcher and 3 `repl-tail` Node child spawns plus burst coalescing sleeps). If `mnemographica` build or vendor static files are absent, the 3D test **skips cleanly** (`18 pass, 1 skipped`) instead of failing. Coverage of the suites:
+Verified on Node `v22.23.2`: **20 tests, 20 pass, 0 fail, 0 skipped** (14 test files) when a built sibling `mnemographica` checkout is present (`node --test`, **~12.4s TAP duration**, clean exit — all servers/watchers closed cleanly so no lingering processes or timers; wall time includes real external `bin/next` watcher and 3 `repl-tail` Node child spawns plus burst coalescing sleeps). If `mnemographica` build or vendor static files are absent, the 3D test **skips cleanly** (`19 pass, 1 skipped`) instead of failing. Coverage of the suites:
 
 1. `test/brain.test.js` — promotion with passing `testSource`, pre-run schema rejection, failing `testSource` rejection preserving live version, version upgrade with usage preservation, `Note`/`Tool` dynamic methods on live and fresh hook-created instances, denied method names, prompt evolve/revert, restart replay persistence, `removeTool`, reserved names and change callbacks.
 2. `test/e2e-loop.test.js` — end-to-end agent turn against a loopback fake SSE model: `define_tool` (streamed in split argument chunks) → model sees `doubleIt` on step 2 → calls it → answers `'42 is the answer.'`; same runtime serves `dyn_doubleIt` via MCP and `repl`; `run_js` circular result serialization; model HTTP 500 error and non-stream JSON response paths; `MODEL_API_KEY` env fallback regression.

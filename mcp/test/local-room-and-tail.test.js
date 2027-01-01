@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const http = require("node:http");
 const { spawn, spawnSync } = require('node:child_process');
 const { PassThrough, Writable } = require('node:stream');
 const fs = require('node:fs');
@@ -181,4 +182,79 @@ test('TUI plain default seat posts into local room log and writes agent reply th
   assert.ok(text.includes('viktor> message in default chat'));
   assert.ok(text.includes('agent> TUI shared reply'));
   assert.equal(calls, 1, 'no double model invocation from room echo');
+});
+
+test('tool executions journaled to journal.jsonl, room !// commands never execute as local REPL/quit, and next --mention matches @Kimi case-insensitively', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reflexia-journal-cmd-'));
+  const roomLog = path.join(dir, 'room.chat.log');
+  const binDir = path.resolve(__dirname, '..', 'bin');
+  const bigB64 = 'A1b2C3d4'.repeat(200); // 1600 chars of base64-looking payload to verify journal elision
+
+  let modelCalls = 0;
+  const modelClient = {
+    url: 'mock://j', model: 'mock-j',
+    async complete() {
+      modelCalls += 1;
+      if (modelCalls === 1) {
+        return {
+          content: '',
+          toolCalls: [
+            { id: 'tc_ok_1', type: 'function', function: { name: 'list_types', arguments: '{}' } },
+            { id: 'tc_img_2', type: 'function', function: { name: 'unknownImgTool', arguments: JSON.stringify({ img: 'data:image/png;base64,' + bigB64 }) } },
+          ],
+          finishReason: 'tool_calls', usage: null,
+        };
+      }
+      return { content: 'done after tools (' + modelCalls + ')', toolCalls: [], finishReason: 'stop', usage: null };
+    },
+  };
+
+  const app = await createApp({
+    headless: true, mcpPort: 0, stateDir: dir, modelClient, apiKey: 'k',
+    localRoomLog: roomLog, localRoomPollMs: 150, localRoomBurstMs: 200, chatSeat: 'viktor', tailRepl: false,
+  });
+  t.after(async () => {
+    delete globalThis.__roomJsProbe;
+    await app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. Tool executions written to append-only journal.jsonl:
+  await app.runUserText('run two tool calls');
+  const journalRaw = fs.readFileSync(path.join(dir, 'journal.jsonl'), 'utf8');
+  const recs = journalRaw.trim().split('\n').map(l => JSON.parse(l));
+  const toolRecs = recs.filter(r => r.op === 'toolCall');
+  assert.equal(toolRecs.length, 2, 'both executed tool calls appended to journal.jsonl');
+  assert.ok(toolRecs.some(r => r.name === 'list_types' && r.ok === true && typeof r.durationMs === 'number'));
+  assert.ok(toolRecs.some(r => r.name === 'unknownImgTool' && r.ok === false));
+  assert.equal(journalRaw.includes(bigB64), false, 'image base64 data URL payload elided from journal args');
+  assert.ok(journalRaw.includes('image data URL omitted'), 'elision marker present in journal args');
+
+  // 2. External room lines with !JS or /quit NEVER execute as local commands (only local keyboard does):
+  const env = Object.assign({}, process.env, { CHAT_LOG: roomLog });
+  spawnSync(path.join(binDir, 'say'), ['kimi', '!globalThis.__roomJsProbe = "executed"'], { env });
+  spawnSync(path.join(binDir, 'say'), ['kimi', '/quit'], { env });
+  await sleep(700);
+  assert.equal(globalThis.__roomJsProbe, undefined, 'external chat !JS line was NOT evaluated in main realm');
+
+  // Also from operator seat (which triggers model turn): text is passed to model prompt as plain text, never run as REPL/quit:
+  const beforeModelCalls = modelCalls;
+  spawnSync(path.join(binDir, 'say'), ['viktor', '!globalThis.__roomJsProbe = "executed"'], { env });
+  spawnSync(path.join(binDir, 'say'), ['viktor', '/quit'], { env });
+  await waitFor(() => modelCalls > beforeModelCalls, 6000, 'viktor room lines delivered to model as plain chat text');
+  await sleep(300);
+  assert.equal(globalThis.__roomJsProbe, undefined, 'operator-seat chat !JS line still NOT executed by host');
+  // Process is still alive and MCP HTTP server still answering /health (room /quit did NOT close server):
+  const h = await new Promise((resolve, reject) => {
+    http.get('http://127.0.0.1:' + app.mcpServer.port + '/health', { agent: false, timeout: 2000 }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); }).on('error', reject);
+  });
+  assert.equal(h, 200, 'MCP server still serving — external room /quit did not shut down process');
+
+  // 3. Case-insensitive --mention in bin/next: '@Kimi' (capital K) wakes seat 'kimi':
+  const nextP = runAsync(path.join(binDir, 'next'), ['kimi', '--mention'], { env }, 7000);
+  await sleep(200);
+  spawnSync(path.join(binDir, 'say'), ['viktor', '@Kimi hi capital K'], { env });
+  const nx = await nextP;
+  assert.equal(nx.status, 0);
+  assert.ok(nx.stdout.includes('@Kimi hi capital K'), 'next --mention matched capital @Kimi case-insensitively');
 });

@@ -188,6 +188,22 @@ function safeStringify(value, maxChars = 30000) {
   return text.length > maxChars ? text.slice(0, maxChars) + '...[truncated]' : text;
 }
 
+// Compact args summary for append-only journal.jsonl — elide image base64 data URLs and cap length:
+function summarizeToolArgs(args) {
+  try {
+    const seen = new WeakSet();
+    const text = JSON.stringify(args === undefined ? {} : args, (k, v) => {
+      if (typeof v === 'string' && v.startsWith('data:image/')) return '[image data URL omitted, ' + v.length + ' chars]';
+      if (typeof v === 'string' && v.length > 4000) return v.slice(0, 4000) + '…[truncated]';
+      if (v && typeof v === 'object') { if (seen.has(v)) return '[Circular]'; seen.add(v); }
+      return v;
+    });
+    return text.length > 6000 ? text.slice(0, 6000) + '…[truncated]' : text;
+  } catch (e) {
+    return '[unserializable args]';
+  }
+}
+
 function createAgentLoop(options) {
   const { brain, modelClient, peers, onEvent = () => {} } = options;
   const stateDir = options.stateDir;
@@ -393,6 +409,7 @@ function createAgentLoop(options) {
           const name = tc.function ? tc.function.name : '';
           const tcId = tc.id || ('call_' + Math.random().toString(36).slice(2));
           let out;
+          const toolT0 = Date.now();
           if (signal.aborted) {
             out = { ok: false, error: 'Skipped — turn aborted by operator' };
           } else {
@@ -410,6 +427,15 @@ function createAgentLoop(options) {
               lastFailSig = null;
               consecSameFails = 0;
             }
+          }
+          // Append-only audit of EVERY tool invocation (survives /clear, history trims and restarts — lives in journal.jsonl):
+          if (typeof brain.journalEntry === 'function') {
+            brain.journalEntry({
+              op: 'toolCall', origin: 'local-model', toolCallId: tcId, name,
+              ok: Boolean(out && out.ok), durationMs: Date.now() - toolT0,
+              args: summarizeToolArgs(parseToolArgs(tc)),
+              error: out && out.ok === false ? String(out.error || '').slice(0, 400) : undefined,
+            });
           }
           history.push({ role: 'tool', tool_call_id: tcId, content: safeStringify(out, 30000) });
         }
