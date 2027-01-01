@@ -4,7 +4,7 @@ const { createModelClient, hasModelApiKey } = require('./model');
 const { createPeers } = require('./peers');
 const { createAgentLoop, BUILTIN_SPECS } = require('./agent');
 const { createMcpHttpServer } = require('./mcp-http');
-const { createTui } = require('./tui');
+const { createTuiFacade } = require('./tui-facade');
 const { evalInMainRealm } = require('./repl');
 const { createBrain3D } = require('./mnemographica-embed');
 const { createTailRepl } = require('./tail-repl');
@@ -317,8 +317,8 @@ async function createApp(options = {}) {
 
   async function doRepl(code) {
     const bindings = strataProfile
-      ? { brain: strataProfile.brain, Root: strataProfile.Root, tools: strataProfile.tools, session: strataProfile.session, mnemonica: brain.mnemonica, peers, agent, mcpBrain: brain, mcpServer }
-      : { brain, mnemonica: brain.mnemonica, peers, agent, mcpServer };
+      ? { brain: strataProfile.brain, Root: strataProfile.Root, tools: strataProfile.tools, session: strataProfile.session, mnemonica: brain.mnemonica, peers, agent, mcpBrain: brain, mcpServer, tui, ui: tui }
+      : { brain, mnemonica: brain.mnemonica, peers, agent, mcpServer, tui, ui: tui };
     const r = await evalInMainRealm(code, bindings, options.replTimeoutMs || 10000);
     return r;
   }
@@ -354,7 +354,7 @@ async function createApp(options = {}) {
       case 'memory_note': return brain.addNote(args.text, args.tags || [], args.author || 'mcp-kimi');
       case 'memory_search': return { ok: true, results: brain.searchNotes(args.query, args.limit || 10) };
       case 'repl_eval': {
-        const r = await evalInMainRealm(args.code, { brain, peers, agent, mnemonica: brain.mnemonica, mcpServer }, options.replTimeoutMs || 15000);
+        const r = await evalInMainRealm(args.code, { brain, peers, agent, mnemonica: brain.mnemonica, mcpServer, tui, ui: tui }, options.replTimeoutMs || 15000);
         // Avoid returning giant rawValue objects into structuredContent by stripping rawValue:
         return { ok: r.ok, result: r.result, error: r.error, durationMs: r.durationMs };
       }
@@ -410,7 +410,7 @@ async function createApp(options = {}) {
     outputPath: options.tailReplOut || process.env.TAIL_REPL_OUT,
     watchMs: options.tailReplWatchMs,
     timeoutMs: options.tailReplTimeoutMs,
-    bindings: { brain, peers, agent, mnemonica: brain.mnemonica, mcpServer },
+    bindings: { brain, peers, agent, mnemonica: brain.mnemonica, mcpServer, get tui() { return tui; }, get ui() { return tui; } },
     onResult: (rec) => {
       events.push({ kind: 'tail-repl-result', seq: rec.seq, ok: rec.ok, source: String(rec.source || '').slice(0, 120) });
       if (tui && !appClosing) {
@@ -504,7 +504,7 @@ async function createApp(options = {}) {
   }
 
   if (!options.headless) {
-    tui = createTui({
+    tui = createTuiFacade({
       input: options.input || process.stdin,
       output: options.output || process.stdout,
       ansi: options.ansi,
@@ -695,6 +695,7 @@ async function createApp(options = {}) {
     localRoom: { enabled: localRoomEnabled, logPath: localRoomLog, agentSeat: agentRoomSeat, get seat() { return chatPeerLabel(); } },
     events,
     get tui() { return tui; },
+    get tuiFacade() { return tui; },
     repl: doRepl,
     runUserText,
     mcpCallTool,

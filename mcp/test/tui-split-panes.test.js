@@ -105,13 +105,12 @@ test('TTY split panes: tooling in top 1/3, chat in bottom 2/3, optional timestam
   tui.tool('[tool] test-tool-marker');
   tui.model('strata> real chat message here');
 
-  assert.equal(term.findRow('── tooling / reflections (1/3)'), 0, 'row 0 is tooling header');
-  const chatHeaderRow = term.findRow('── chat (2/3) ──');
+  const sepRow = term.rows().findIndex(l => { const t = l.trim(); return t.length >= 5 && /^─+$/.test(t); });
   const toolRow = term.findRow('test-tool-marker');
   const chatRow = term.findRow('real chat message here');
-  assert.ok(chatHeaderRow > 3 && chatHeaderRow < 26, 'chat header positioned in lower portion of screen: ' + chatHeaderRow);
-  assert.ok(toolRow > 0 && toolRow < chatHeaderRow, 'tool line rendered inside top tooling pane');
-  assert.ok(chatRow > chatHeaderRow, 'chat line rendered inside chat pane below chat header');
+  assert.ok(sepRow > 3 && sepRow < 26, 'thin separator row positioned between top tooling third and bottom chat two-thirds: ' + sepRow);
+  assert.ok(toolRow >= 0 && toolRow < sepRow, 'tool line rendered inside top tooling pane above separator');
+  assert.ok(chatRow > sepRow, 'chat line rendered inside chat pane below separator');
   assert.ok(/\d{2}:\d{2}:\d{2} strata> real chat message here/.test(term.text()), 'chat line shows HH:MM:SS timestamp + who');
 
   assert.equal(tui.toggleTimestamps(), false, 'toggleTimestamps turns timestamps off');
@@ -168,7 +167,7 @@ test('TTY stderr/stdout capture routes external logs to tooling pane and suppres
   assert.ok(!toolsText.includes('For help, see'), 'debugger help banner suppressed');
   assert.ok(toolsText.includes('[strata timer] tick log line'), 'non-banner stderr routed to tooling pane');
   assert.ok(toolsText.includes('stray stdout log line'), 'stray stdout routed to tooling pane');
-  assert.ok(term.text().includes('cdp banners hidden: 4'), 'tooling header shows suppressed inspector banner count');
+  assert.equal(tui.hiddenBannerCount, 4, '4 JS-level inspector banner lines counted as suppressed');
 
   tui.close();
   assert.equal(process.stdout.write, origOut, 'stdout.write restored on TUI close');
@@ -218,4 +217,46 @@ test('Strata profile on split TUI: inner reflections go to tooling pane only, fi
   // 3. /ts keyboard command toggles timestamps:
   input.write('/ts\r');
   await waitFor(() => app.tui.timestamps === false, 3000, '/ts command toggles timestamps off');
+});
+
+
+test('TUI facade is live-swappable from inside a running app via ui.replace (decorator + full factory) and ui.reset without restart', async (t) => {
+  const term = createFixedScreen(30, 100);
+  const input = makeTtyInput();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reflexia-facade-'));
+  const app = await createApp({
+    headless: false, input, output: term.stream, ansi: true,
+    exitOnQuit: false, mcpPort: 0, stateDir: dir, tailRepl: false,
+    modelClient: { url: 'mock://f', model: 'm', complete: async () => ({ content: 'unused', toolCalls: [], finishReason: 'stop' }) },
+    apiKey: 'k', localRoom: false,
+  });
+  t.after(async () => { input.end(); await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+  assert.equal(app.tui, app.tuiFacade, 'app.tui and app.tuiFacade expose the same live facade object');
+  const originalBackend = app.tui.getBackend();
+  assert.equal(typeof originalBackend.model, 'function');
+
+  // 1. Decorator mode via `!` REPL `ui` binding — underlying backend keeps running, only `model` is intercepted:
+  const r = await app.repl("ui.replace({ model: (t) => { globalThis.__decoratedMsgs = (globalThis.__decoratedMsgs || []).concat([t]); return 'intercepted'; } }, { closePrevious: false }); return 'swapped-ok';");
+  assert.equal(r.ok, true, 'repl replace succeeded: ' + JSON.stringify(r));
+  assert.ok(r.result.includes('swapped-ok'), 'repl returned swap marker');
+  assert.equal(app.tui.model('intercepted model line'), 'intercepted', 'decorator override handles model()');
+  assert.deepEqual(globalThis.__decoratedMsgs, ['intercepted model line']);
+  assert.equal(app.tui.closed, false, 'old backend still alive underneath decorator');
+  app.tui.info('underlying info still works');
+  assert.ok(app.tui.toolLines.some(l => l.includes('underlying info still works')), 'non-overridden info() delegates to original backend');
+
+  // 2. Full factory replacement via MCP repl_eval path — closes old backend and installs custom backend object:
+  const mcpRes = await app.mcpCallTool('repl_eval', { code: "ui.replace(() => { const seen = []; let isClosed = false; return { isTty: true, get closed() { return isClosed; }, info: (t) => { seen.push(t); }, model: (t) => { seen.push('M:' + t); }, close: () => { isClosed = true; }, getSeen: () => seen }; }); return 'factory-swapped';" });
+  assert.equal(mcpRes.ok, true, 'mcp repl_eval factory swap ok: ' + JSON.stringify(mcpRes));
+  assert.ok(app.tui.getBackend() !== originalBackend, 'backend instance replaced without restarting app');
+  assert.equal(originalBackend.closed, true, 'previous default backend closed on full factory replacement');
+  app.tui.info('custom info channel');
+  assert.deepEqual(app.tui.getBackend().getSeen(), ['custom info channel'], 'custom backend info invoked');
+
+  // 3. reset() restores a fresh default TUI cleanly:
+  app.tui.reset();
+  assert.equal(app.tui.getBackend().isTty, true, 'reset restores default TTY backend');
+  assert.equal(app.tui.closed, false);
+  delete globalThis.__decoratedMsgs;
 });

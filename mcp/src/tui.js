@@ -103,6 +103,7 @@ function createTui(options = {}) {
       get draftLines() { return null; },
       get chatLines() { return null; },
       get toolLines() { return null; },
+      get hiddenBannerCount() { return 0; },
       close() {
         if (closed) return;
         closed = true;
@@ -226,16 +227,17 @@ function createTui(options = {}) {
     winStart = Math.max(0, Math.min(winStart, Math.max(0, ed.chunks.length - editorRows)));
 
     const editorTopRow = H - editorRows + 1; // editor occupies editorTopRow..H
-    // Tool header row 1; tool body; chat header row; chat body; then editor:
-    const availTotal = editorTopRow - 2; // rows from row 2 up to row above editorTopRow (includes 1 chat header row)
-    const toolRows = Math.max(1, Math.floor((availTotal - 1) / 3));
-    const chatRows = Math.max(1, (availTotal - 1) - toolRows);
-    const toolTop = 2;
+    // Pure content rows + ONE thin separator row between tooling (top ~1/3) and chat (bottom ~2/3); no ratio labels:
+    const totalLogRows = editorTopRow - 1; // all rows above editor
+    const bodyRows = Math.max(2, totalLogRows - 1); // minus 1 separator row
+    const toolRows = Math.max(1, Math.floor(bodyRows / 3));
+    const chatRows = Math.max(1, bodyRows - toolRows);
+    const toolTop = 1;
     const toolBottom = toolTop + toolRows - 1;
-    const chatHeaderRow = toolBottom + 1;
-    const chatTop = chatHeaderRow + 1;
+    const sepRow = toolBottom + 1;
+    const chatTop = sepRow + 1;
     const chatBottom = chatTop + chatRows - 1; // === editorTopRow - 1
-    return { W, wrapW, H, editorTopRow, toolTop, toolBottom, chatHeaderRow, chatTop, chatBottom, toolRows, chatRows, winStart, editorRows };
+    return { W, wrapW, H, editorTopRow, toolTop, toolBottom, sepRow, chatTop, chatBottom, toolRows, chatRows, winStart, editorRows };
   }
 
   function paintRawRow(row, content) {
@@ -280,12 +282,8 @@ function createTui(options = {}) {
     }
   }
 
-  function paintHeaders(g) {
-    const hiddenNote = inspectorHidden > 0 ? ' · cdp banners hidden: ' + inspectorHidden : '';
-    const toolHdr = clipToWidth('── tooling / reflections (1/3)' + hiddenNote + ' ── /ts time · Ctrl+W/K/U cut-paste', g.wrapW);
-    const chatHdr = clipToWidth('── chat (2/3) ──', g.wrapW);
-    paintRawRow(1, ansi.dim(toolHdr));
-    paintRawRow(g.chatHeaderRow, ansi.dim(chatHdr));
+  function paintSeparator(g) {
+    paintRawRow(g.sepRow, ansi.dim('─'.repeat(g.wrapW)));
   }
 
   function paintChat(g) {
@@ -320,7 +318,7 @@ function createTui(options = {}) {
     if (redrawHandle !== null) { clearTimeout(redrawHandle); redrawHandle = null; }
     const g = computeGeom();
     paintTool(g);
-    paintHeaders(g);
+    paintSeparator(g);
     paintChat(g);
     drawEditorInGeom(g);
   }
@@ -828,6 +826,7 @@ function createTui(options = {}) {
     get draftLines() { return lines.slice(); },
     get chatLines() { return chatEntries.map(e => e.text); },
     get toolLines() { return toolEntries.map(e => e.text); },
+    get hiddenBannerCount() { return inspectorHidden; },
     close() { closeInternal(); },
   };
 }
