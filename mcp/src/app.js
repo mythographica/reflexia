@@ -434,8 +434,9 @@ async function createApp(options = {}) {
 
   if (isStrataProfile) {
     const { createStrataProfile } = require('./strata-profile');
-    // Route inner self-reflections and working prose to the tooling/reflections pane (not room chat),
-    // while real final replies and explicit chatRoom.post calls go to chat pane AND room log once:
+    // Natural-language speech (final replies OR prose alongside code) goes to chat pane + room log once —
+    // it is her talking to people, never hidden as '[working]'. Machine work (JS code blocks, Observations)
+    // and silent inner self-prompt reflections go to the service/tooling pane only:
     const deliver = (text, metaOrSeat) => {
       if (!text) return;
       const meta = (metaOrSeat && typeof metaOrSeat === 'object')
@@ -445,13 +446,13 @@ async function createApp(options = {}) {
       if (kind === 'self-prompt') {
         if (tui) tui.info('[' + agentRoomSeat + ' reflection] ' + text);
         events.push({ kind: 'strata-reflection', text });
-      } else if (kind === 'intermediate') {
-        if (tui) tui.tool('[' + agentRoomSeat + ' working] ' + text);
-        events.push({ kind: 'strata-working', text });
+      } else if (kind === 'tool-trace') {
+        if (tui) tui.tool('[' + agentRoomSeat + ' js] ' + text);
+        events.push({ kind: 'strata-code-trace', text });
       } else {
         const seat = meta.seat || agentRoomSeat;
         if (tui) tui.model(seat + '> ' + text);
-        events.push({ kind: 'strata-output', text });
+        events.push({ kind: kind === 'intermediate' ? 'strata-intermediate' : 'strata-output', text });
         if (localRoomEnabled) {
           try { peers.sendStrata(text, seat, 'local'); } catch (_) {}
         }

@@ -184,6 +184,8 @@ test('Strata profile on split TUI: inner reflections go to tooling pane only, fi
   const strataModelCaller = async (messages) => {
     const last = String(messages[messages.length - 1].content || '');
     if (last.includes('INNER_PROMPT_MARKER')) return 'secret inner reflection text';
+    if (last.includes('WORK_WITH_CODE_MARKER') && !last.startsWith('Observation')) return 'Spoken words while checking things.\n```js\nreturn 6 * 7;\n```';
+    if (last.startsWith('Observation') || last.includes('Observation (real main-thread')) return 'Done checking things.';
     return 'Public spoken answer from Strata.';
   };
 
@@ -213,6 +215,18 @@ test('Strata profile on split TUI: inner reflections go to tooling pane only, fi
   assert.ok(!app.tui.toolLines.join('\n').includes('Public spoken answer from Strata.'), 'final reply not mixed into tooling pane');
   const logText = fs.readFileSync(roomLog, 'utf8');
   assert.equal(logText.split('Public spoken answer from Strata.').length - 1, 1, 'final reply written to room log once');
+
+  // 2b. Prose spoken alongside code -> chat pane + room log once; code + observations -> service pane ONLY:
+  const r2 = await app.runUserText('WORK_WITH_CODE_MARKER');
+  assert.ok(app.tui.chatLines.some(l => l.includes('Spoken words while checking things.')), 'spoken prose alongside code shown in chat pane');
+  assert.ok(app.tui.chatLines.some(l => l.includes('Done checking things.')), 'final reply shown in chat pane');
+  assert.ok(app.tui.toolLines.some(l => l.includes('return 6 * 7') && l.includes('[strata js]')), 'executed JS code shown in service pane');
+  assert.ok(app.tui.toolLines.some(l => l.includes('42')), 'Observation result shown in service pane');
+  assert.ok(!app.tui.chatLines.some(l => l.includes('return 6 * 7')), 'JS code NOT placed in chat pane');
+  const logAfterCode = fs.readFileSync(roomLog, 'utf8');
+  assert.equal(logAfterCode.split('Spoken words while checking things.').length - 1, 1, 'spoken prose with code in room log once');
+  assert.equal(logAfterCode.split('Done checking things.').length - 1, 1, 'final reply in room log once');
+  assert.ok(!logAfterCode.includes('return 6 * 7'), 'JS code NOT written into shared room chat log');
 
   // 3. /ts keyboard command toggles timestamps:
   input.write('/ts\r');

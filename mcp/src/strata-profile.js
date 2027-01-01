@@ -167,7 +167,7 @@ function buildStrataSystemPrompt({ workDir, historyTokenCap = 116880 }) {
     '- Real Mnemonica hint: `Root.define("Name", function(a){ this.field = a; this.act = function(x){ this.field += x; return this.field; }; })` defines real subtypes on Root. Construct root with `new Root()`, and construct subtypes from a PARENT INSTANCE via `new rootInstance.Name(arg)`.',
     '',
     'HOW YOUR TEXT WORKS:',
-    '- If your reply contains ```js blocks, ANY prose you write outside them is posted to the room LIVE while your code runs, and your turn CONTINUES after you get Observations.',
+    '- If your reply contains ```js blocks, ANY natural-language prose you write outside them IS SPOKEN TO THE ROOM LIVE (chat pane + room log) while your code runs, and your turn CONTINUES after you get Observations. To work silently in code WITHOUT speaking to the room, write ONLY js blocks with no prose around them. Your js code and Observations are shown to Viktor in the service/tooling pane, never mixed into chat.',
     '- If your reply has NO code blocks, your prose is your final message to the room and your turn pauses until the next room message or timer wake. Your working conversation (including real Observations) is KEPT across turns and persisted to disk.',
     '- To make a timer PROMPT YOUR BRAIN (model inference, not just counter math), call globalThis.promptSelf(innerPromptText) from inside setInterval or anywhere in your JS, or use tools.promptEvery(name, ms, promptText) with built-in anti-pileup guard.',
     '- Hardware timing fact: one local model reply on this laptop takes roughly 30–90 seconds on local Qwen. Pure JS counter ticks cost microseconds; self-prompted MODEL turns work best spaced around 3–15 minutes apart rather than seconds.',
@@ -283,7 +283,7 @@ function createFencedLoop(options) {
         return { ok: true, replyText: clean, steps: roundsWithCode, lastSay: clean };
       }
 
-      // Intermediate prose alongside code blocks is posted to room LIVE while turn continues:
+      // Spoken prose alongside code blocks goes LIVE to chat/room (never lost); bare code-only blocks stay silent in service pane:
       if (prose && typeof options.onIntermediateProse === 'function') {
         try { options.onIntermediateProse(prose); } catch (_) {}
       }
@@ -295,6 +295,9 @@ function createFencedLoop(options) {
         const r = await runStrataJsBlock(b, blockCtx);
         results.push(r);
         roundsWithCode++;
+      }
+      if (typeof options.onJsTrace === 'function') {
+        try { options.onJsTrace({ round: round + 1, codeBlocks: blocks.slice(), results }); } catch (_) {}
       }
       // Clock note is measurement-only telemetry — NO hard wall-clock turn limit (Viktor's rule: let her measure and judge time):
       const clockNote = '\n[clock (measurement only, no limit): turn elapsed ' + Math.round((Date.now() - turnStartedAt) / 1000) + 's; last round took ' + Math.round((Date.now() - roundStartedAt) / 1000) + 's; code blocks executed so far ' + roundsWithCode + ']';
@@ -504,6 +507,12 @@ function createStrataProfile(options = {}) {
     mcpBrain: options.mcpBrain || null, peers: options.peers || null,
     workDir, stateDir, maxRounds: options.maxRounds, asyncBudgetMs: options.asyncBudgetMs, historyTokenCap,
     onIntermediateProse: (text) => { if (options.onOutput) options.onOutput(text, { kind: 'intermediate' }); },
+    onJsTrace: (info) => {
+      if (!options.onOutput) return;
+      const codeText = info.codeBlocks.map((c, i) => (info.codeBlocks.length > 1 ? '// block ' + (i + 1) + ':\n' : '') + c).join('\n');
+      const obsText = JSON.stringify(info.results);
+      options.onOutput('round ' + info.round + ' code:\n' + codeText.slice(0, 1400) + '\n-> observation:\n' + obsText.slice(0, 1200), { kind: 'tool-trace' });
+    },
     onSelfPromptReply: (text) => { if (options.onOutput) options.onOutput(text, { kind: 'self-prompt' }); },
   });
 
