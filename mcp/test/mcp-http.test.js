@@ -72,7 +72,7 @@ test('MCP Streamable HTTP server serves tools, shared brain and SSE tools/list_c
     jsonrpc: '2.0', id: 2, method: 'tools/list', params: {},
   }));
   const fixedTools = JSON.parse(listRes.text).result.tools.map(t => t.name);
-  for (const expected of ['agent_chat', 'brain_define_tool', 'brain_remove_tool', 'brain_list_tools', 'memory_note', 'memory_search', 'repl_eval', 'chat_peer', 'read_peer', 'tui_say', 'brain_status']) {
+  for (const expected of ['agent_chat', 'brain_define_tool', 'brain_remove_tool', 'brain_list_tools', 'memory_note', 'memory_search', 'repl_eval', 'chat_connections', 'chat_peer', 'read_peer', 'tui_say', 'brain_status']) {
     assert.ok(fixedTools.includes(expected), 'tools/list includes ' + expected);
   }
 

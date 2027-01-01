@@ -123,20 +123,47 @@ const BUILTIN_SPECS = [
     schema: { type: 'object', properties: { url: { type: 'string' }, maxChars: { type: 'number' } }, required: ['url'] },
   },
   {
-    name: 'chat_peer',
-    description: 'Send a chat message directly to peer "k185" (chat_3 HTTPS room) or "strata" (local Strata chat log).',
+    name: 'chat_connections',
+    description: 'Configure and inspect chat connections LIVE at runtime (NO restart needed). op: "list" (default), "connect"/"upsert" (name, type "chat3"|"chatlog", url for chat3, path/logPath for chatlog, optional token [kept only in memory, never echoed] or tokenEnv name or tokenFile path, seat, pollMs, enabled, probe=true default), "remove" (name), "enable"/"disable" (name), "probe" (name — non-mutating reachability test). Use this to connect to a new chat room found in conversation or disconnect/repoint an existing one.',
     schema: {
       type: 'object',
-      properties: { target: { type: 'string', enum: ['k185', 'strata'] }, text: { type: 'string' } },
+      properties: {
+        op: { type: 'string', enum: ['list', 'connect', 'upsert', 'add', 'remove', 'disconnect', 'enable', 'disable', 'probe'] },
+        name: { type: 'string', description: 'Connection identifier e.g. k185, strata, or custom ^[a-zA-Z][a-zA-Z0-9_-]{0,31}$' },
+        type: { type: 'string', enum: ['chat3', 'chatlog'] },
+        url: { type: 'string', description: 'For chat3: http(s):// room URL' },
+        logPath: { type: 'string', description: 'For chatlog: path to local chat log file' },
+        path: { type: 'string', description: 'Alias for logPath on chatlog' },
+        token: { type: 'string', description: 'Optional room token — held in memory only, never persisted or echoed back' },
+        tokenFile: { type: 'string' },
+        tokenEnv: { type: 'string', description: 'Env var name holding token (persisted as reference, never token value)' },
+        seat: { type: 'string', description: 'Sender seat name for this connection (default: operator seat)' },
+        pollMs: { type: 'number' },
+        enabled: { type: 'boolean' },
+        probe: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'chat_peer',
+    description: 'Send a chat message to a configured chat connection by name (e.g. "k185", "strata", or any custom connection created via chat_connections).',
+    schema: {
+      type: 'object',
+      properties: { target: { type: 'string', description: 'Connection name (k185, strata, or custom name from chat_connections)' }, text: { type: 'string' }, seat: { type: 'string' } },
       required: ['target', 'text'],
     },
   },
   {
     name: 'read_peer',
-    description: 'Read recent messages received from peer "k185" (chat_3) or "strata".',
+    description: 'Read messages from a configured chat connection (name from chat_connections). Default reads live incoming inbox buffer; set history=true to fetch room backlog / log file tail on demand without advancing live cursor (for chat3 pass optional after byte offset, returns nextOffset for pagination). Use to investigate what is being discussed and include real chat context in answers.',
     schema: {
       type: 'object',
-      properties: { target: { type: 'string', enum: ['k185', 'strata'] }, limit: { type: 'number' } },
+      properties: {
+        target: { type: 'string', description: 'Connection name (k185, strata, or custom name)' },
+        limit: { type: 'number' },
+        history: { type: 'boolean', description: 'true = fetch history/backlog from room or log tail instead of in-memory inbox' },
+        after: { type: 'number', description: 'chat3 byte offset to start reading history from (default 0)' },
+      },
       required: ['target'],
     },
   },
@@ -243,6 +270,7 @@ function createAgentLoop(options) {
       'Be honest about what is verified vs assumed; keep turns focused and do not loop on empty words. Measure real time and results. There is NO artificial step ceiling on your turns — keep building and verifying for as many steps as real work takes; turns end when you finish, when the operator interrupts, or on real failure loops (repeated identical failing tool calls are stopped by a circuit breaker so avoid repeating identical errors — change approach instead).',
       'Operator conversation vs work: when the operator states a TUI feature wish (e.g. multiline input, image paste) that belongs to your host TUI code or harness, answer concisely and ask/propose before launching shell spelunking — do NOT spend many steps reverse-engineering binaries, keymaps or other agents\' private session directories/logs (~/.kimi-code/sessions, other agents\' media) on your own initiative.',
       'If the operator pastes or attaches an image, it arrives as image_url blocks in your user message (you have image_in vision capability).',
+      'Chat rooms are runtime-configurable via `chat_connections` (list/connect/remove/enable/disable/probe) — adding or repointing a chat3 HTTPS room or local chatlog file NEVER requires a restart. `read_peer` (especially with history:true) lets you investigate what is actually being said in a room or file and ground your answers in real chat context before replying; use `chat_peer` with any connection name to send.',
     ];
     const facets = brain.promptFacetsText();
     if (facets) base.push('\nYour self-evolved behavioral facets:\n' + facets);
@@ -271,10 +299,21 @@ function createAgentLoop(options) {
           return { ok: r.status >= 200 && r.status < 300, status: r.status, text: r.text };
         } catch (e) { return { ok: false, error: String(e.message || e) }; }
       }
+      case 'chat_connections': {
+        const op = String(args.op || 'list').toLowerCase();
+        if (op === 'list') return { ok: true, connections: peers.listConnections(), note: 'Configure with op:"connect" (name, type chat3|chatlog, url or path/logPath, token/tokenEnv/tokenFile) — active immediately, no restart.' };
+        if (op === 'connect' || op === 'upsert' || op === 'add') return await peers.upsertConnection(args);
+        if (op === 'remove' || op === 'disconnect') return peers.removeConnection(args.name);
+        if (op === 'enable') return peers.setEnabled(args.name, true);
+        if (op === 'disable') return peers.setEnabled(args.name, false);
+        if (op === 'probe') return await peers.probeConnection(args.name);
+        return { ok: false, error: 'Unknown op "' + op + '" — use list | connect | remove | enable | disable | probe' };
+      }
       case 'chat_peer':
-        try { return await peers.sendPeer(args.target, args.text, { seat: args.seat }); }
-        catch (e) { return { ok: false, error: String(e.message || e) }; }
-      case 'read_peer': return peers.readPeer(args.target, args.limit || 20);
+        return peers.sendPeer(args.target, args.text, { seat: args.seat });
+      case 'read_peer':
+        if (args.history) return await peers.readHistory(args.target, { limit: args.limit || 50, after: args.after });
+        return peers.readPeer(args.target, args.limit || 20);
       default: return { ok: false, error: 'Not a built-in tool' };
     }
   }

@@ -16,6 +16,7 @@ const BANNER_HELP = [
   '  /mcp               show MCP endpoint URL and tool count (tools load dynamically via tools/list_changed)',
   '  /3d  or  /3d open  show (or open in browser) embedded Mnemographica 3D graph URL of this live brain',
   '  /stats             status of agent, brain, model endpoint, peers',
+  '  /chats             list runtime-configured chat connections (live add/remove via chat_connections tool or MCP — no restart)',
   '  /image <path>      attach an image file (PNG/JPEG/WebP/GIF) to send with your next message',
   '',
   'Typing keys (interactive terminal):',
@@ -106,6 +107,7 @@ async function createApp(options = {}) {
   });
 
   peers = options.peers || createPeers({
+    stateDir,
     strataLogPath: options.strataLogPath,
     chat3Url: options.chat3Url,
     chat3Token: options.chat3Token,
@@ -148,8 +150,9 @@ async function createApp(options = {}) {
     { name: 'memory_note', description: 'Add a durable Mnemonica Note into shared brain notes.', inputSchema: { type: 'object', properties: { text: { type: 'string' }, tags: { type: 'array', items: { type: 'string' } } }, required: ['text'] } },
     { name: 'memory_search', description: 'Search shared Mnemonica Notes.', inputSchema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'number' } }, required: ['query'] } },
     { name: 'repl_eval', description: 'Evaluate JS directly in this process main V8 realm (bindings: brain, peers, agent, mnemonica, mcpServer). Supports await and return.', inputSchema: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } },
-    { name: 'chat_peer', description: 'Send message to peer "k185" (chat_3) or "strata" (local Strata log) via this brain\'s peer interfaces.', inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['k185', 'strata'] }, text: { type: 'string' }, seat: { type: 'string' } }, required: ['target', 'text'] } },
-    { name: 'read_peer', description: 'Read recent incoming messages from "k185" or "strata".', inputSchema: { type: 'object', properties: { target: { type: 'string', enum: ['k185', 'strata'] }, limit: { type: 'number' } }, required: ['target'] } },
+    { name: 'chat_connections', description: 'Runtime-configure chat connections without restart: op list|connect|remove|enable|disable|probe. chat3 takes url + optional token (memory-only)/tokenEnv/tokenFile; chatlog takes path/logPath. Non-secret configs persist in state/peers-config.json.', inputSchema: { type: 'object', properties: { op: { type: 'string', enum: ['list', 'connect', 'upsert', 'add', 'remove', 'disconnect', 'enable', 'disable', 'probe'] }, name: { type: 'string' }, type: { type: 'string', enum: ['chat3', 'chatlog'] }, url: { type: 'string' }, logPath: { type: 'string' }, path: { type: 'string' }, token: { type: 'string' }, tokenFile: { type: 'string' }, tokenEnv: { type: 'string' }, seat: { type: 'string' }, pollMs: { type: 'number' }, enabled: { type: 'boolean' }, probe: { type: 'boolean' } } } },
+    { name: 'chat_peer', description: 'Send message to any configured chat connection name (k185, strata, or custom from chat_connections).', inputSchema: { type: 'object', properties: { target: { type: 'string' }, text: { type: 'string' }, seat: { type: 'string' } }, required: ['target', 'text'] } },
+    { name: 'read_peer', description: 'Read messages from a configured chat connection name. history=true fetches room backlog / log tail on demand (optional after byte offset for chat3) without advancing live cursor.', inputSchema: { type: 'object', properties: { target: { type: 'string' }, limit: { type: 'number' }, history: { type: 'boolean' }, after: { type: 'number' } }, required: ['target'] } },
     { name: 'tui_say', description: 'Print a line directly to the terminal TUI of this runtime (talk to the human at the terminal without invoking a model turn).', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } },
     { name: 'brain_status', description: 'Status of runtime: brain stats, model URL/name (never API key), peers status, MCP SSE client count.', inputSchema: { type: 'object', properties: {} } },
   ];
@@ -174,10 +177,12 @@ async function createApp(options = {}) {
         // Avoid returning giant rawValue objects into structuredContent by stripping rawValue:
         return { ok: r.ok, result: r.result, error: r.error, durationMs: r.durationMs };
       }
+      case 'chat_connections': return agent.executeAnyTool('chat_connections', args);
       case 'chat_peer':
-        try { return await peers.sendPeer(args.target, args.text, { seat: args.seat || 'kimi' }); }
-        catch (e) { return { ok: false, error: String(e.message || e) }; }
-      case 'read_peer': return peers.readPeer(args.target, args.limit || 20);
+        return peers.sendPeer(args.target, args.text, { seat: args.seat || 'kimi' });
+      case 'read_peer':
+        if (args.history) return peers.readHistory(args.target, { limit: args.limit || 50, after: args.after });
+        return peers.readPeer(args.target, args.limit || 20);
       case 'tui_say': {
         const text = String(args.text || '');
         if (tui) tui.info('[from MCP] ' + text);
@@ -290,6 +295,15 @@ async function createApp(options = {}) {
             const r = tui.attachImageFile(rest);
             if (r.ok) tui.info('Attached ' + r.label + ' (' + r.bytes + ' bytes) from ' + r.path + ' — will be included in your next message to the local agent.');
             else tui.error('Image attach failed: ' + r.error);
+            return;
+          }
+          if (cmd === 'chats') {
+            const list = peers.listConnections();
+            if (!list.length) { tui.info('No chat connections configured yet. Configure at runtime (no restart) via chat_connections tool, or ask the local agent / Kimi over MCP to connect a chat3 URL or chatlog path.'); return; }
+            for (const c of list) {
+              const where = c.type === 'chat3' ? c.url : c.logPath;
+              tui.info('  ' + c.name + ' [' + c.type + (c.enabled ? '' : ', disabled') + '] -> ' + where + ' · seat=' + c.seat + ' · inbox=' + c.inboxCount + (c.type === 'chat3' ? ' · token=' + (c.hasToken ? c.tokenSource : 'none') : '') + (c.lastError ? ' · lastError=' + c.lastError : ''));
+            }
             return;
           }
           if (cmd === 'seat') {
