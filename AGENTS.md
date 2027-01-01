@@ -16,7 +16,7 @@ This repository is both **an experiment on self-augmenting agents** and **code t
 6. **Preserve design-intent comments** when refactoring (comments explaining *why* a trap exists — e.g. pre-hook args reference, WeakMap internal props, read-only `vscode` shim in monitor — are load-bearing memory).
 7. **CDP rules on a live agent (`strata-loop` or `chat_s` on port 9229):** use plain `Runtime.evaluate` only. **Never** enable/pause via `Debugger` domain on a live agent loop (pausing or rebinding `callModel` stalls/aborts its real turn).
 
-## 2. Trust models — understand which cage an agent is in
+## 2. Trust models — understand which vessel an agent lives in
 
 | Runtime | Where model code executes | Privileges |
 |---|---|---|
