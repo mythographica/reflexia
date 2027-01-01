@@ -1,6 +1,6 @@
 'use strict';
 const { createBrain } = require('./brain');
-const { createModelClient } = require('./model');
+const { createModelClient, hasModelApiKey } = require('./model');
 const { createPeers } = require('./peers');
 const { createAgentLoop, BUILTIN_SPECS } = require('./agent');
 const { createMcpHttpServer } = require('./mcp-http');
@@ -85,13 +85,14 @@ async function createApp(options = {}) {
     origEmit(ev);
   }
 
-  const modelClient = options.modelClient || createModelClient({
+  const modelOpts = {
     url: options.modelUrl,
     model: options.model,
     apiKey: options.apiKey,
     apiKeyFile: options.apiKeyFile,
     timeoutMs: options.modelTimeoutMs,
-  });
+  };
+  const modelClient = options.modelClient || createModelClient(modelOpts);
 
   const brain = createBrain({
     stateDir,
@@ -197,7 +198,7 @@ async function createApp(options = {}) {
     authToken: options.mcpAuthToken,
     toolsProvider: mcpToolsList,
     callTool: mcpCallTool,
-    healthProvider: () => ({ brain: brain.stats(), modelConfigured: Boolean(options.apiKey || process.env.AGENT_API_KEY || process.env.MODEL_API_KEY || options.apiKeyFile || process.env.AGENT_API_KEY_FILE), peers: peers.status() }),
+    healthProvider: () => ({ brain: brain.stats(), modelConfigured: hasModelApiKey(modelOpts), peers: peers.status() }),
   });
   await mcpServer.start();
 
@@ -307,12 +308,12 @@ async function createApp(options = {}) {
 
   if (tui) {
     tui.info('Reflexia stdio brain + TUI started (pure Node main loop).');
-    tui.info('Model: ' + modelClient.model + ' @ ' + modelClient.url + ' (key set: ' + Boolean(options.apiKey || process.env.AGENT_API_KEY || process.env.MODEL_API_KEY || options.apiKeyFile || process.env.AGENT_API_KEY_FILE || process.env.MODEL_API_KEY_FILE) + ')');
+    tui.info('Model: ' + modelClient.model + ' @ ' + modelClient.url + ' (key set: ' + hasModelApiKey(modelOpts) + ')');
     tui.info('MCP for Kimi: ' + mcpServer.url + ' · CDP inspector: --inspect flag (default ws://127.0.0.1:9229) · Brain: ' + JSON.stringify(brain.stats()));
     tui.info('Type /help for commands, @k185/@strata to message peers, !code for live JS REPL.');
   }
 
-  return {
+  const appApi = {
     brain, agent, peers, modelClient, mcpServer,
     events,
     get tui() { return tui; },
@@ -322,6 +323,9 @@ async function createApp(options = {}) {
     mcpToolsList,
     close: closeAll,
   };
+  // Global handle for CDP Runtime.evaluate on --inspect port (plain JS expressions, no Debugger domain needed):
+  globalThis.reflexia = appApi;
+  return appApi;
 }
 
 async function startApp(options = {}) {

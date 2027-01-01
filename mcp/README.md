@@ -162,7 +162,7 @@ Also implements `initialize` (echoes `protocolVersion`), `ping`, `notifications/
 
 - **Terminal REPL:** `!brain.stats()`, `!brain.listToolsDetailed()`, `!await agent.runTurn('...')` run synchronously/awaited in the main realm via `src/repl.js` (`vm.runInThisContext` + async wrapper with expression-then-statement fallback and async timeout race).
 - **MCP REPL:** `repl_eval` executes the same `evalInMainRealm` from Kimi over HTTP — same realm, same live objects.
-- **CDP (`--inspect`):** gives full Chrome DevTools Protocol access to the exact V8 isolate running TUI, brain and MCP. **Rule when inspecting a live agent:** use plain `Runtime.evaluate` only; **never** call `Debugger.enable` or pause on a live loop (pausing stalls its real turns).
+- **CDP (`--inspect`):** gives full Chrome DevTools Protocol access to the exact V8 isolate running TUI, brain and MCP. A global handle `globalThis.reflexia` (same object returned by `createApp`) is installed so plain CDP `Runtime.evaluate` expressions can reach it directly, e.g. `JSON.stringify(reflexia.brain.stats())` or `await reflexia.runUserText('hi')`. **Rule when inspecting a live agent:** use plain `Runtime.evaluate` only; **never** call `Debugger.enable` or pause on a live loop (pausing stalls its real turns).
 
 ---
 

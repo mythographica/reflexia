@@ -117,4 +117,32 @@ test('agent loop invents a tool, sees it on next model step, calls it, and answe
   const jsonClient = createModelClient({ url: baseUrl + '/json', apiKey: 'k' });
   const jsonRes = await jsonClient.complete({ messages: [] });
   assert.equal(jsonRes.content, 'plain-json-reply');
+
+  // Regression: MODEL_API_KEY / AGENT_API_KEY env vars must be used by client even without opts.apiKey:
+  const savedModelKey = process.env.MODEL_API_KEY;
+  const savedAgentKey = process.env.AGENT_API_KEY;
+  try {
+    process.env.MODEL_API_KEY = 'placeholder-test-key';
+    delete process.env.AGENT_API_KEY;
+    // Intercept outgoing Authorization header via a small local server:
+    let seenAuth = '';
+    const authServer = http.createServer((req, res) => {
+      seenAuth = req.headers.authorization || '';
+      req.resume();
+      req.on('end', () => writeSseText(res, ['env-ok']));
+    });
+    await new Promise(r => authServer.listen(0, '127.0.0.1', r));
+    try {
+      const c = createModelClient({ url: 'http://127.0.0.1:' + authServer.address().port + '/v1/chat/completions' });
+      const r2 = await c.complete({ messages: [] });
+      assert.equal(r2.content, 'env-ok');
+      assert.equal(seenAuth, 'Bearer placeholder-test-key');
+    } finally {
+      authServer.closeAllConnections?.();
+      authServer.close();
+    }
+  } finally {
+    if (savedModelKey === undefined) delete process.env.MODEL_API_KEY; else process.env.MODEL_API_KEY = savedModelKey;
+    if (savedAgentKey === undefined) delete process.env.AGENT_API_KEY; else process.env.AGENT_API_KEY = savedAgentKey;
+  }
 });

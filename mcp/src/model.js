@@ -3,11 +3,19 @@ const http = require('node:http');
 const https = require('node:https');
 const fs = require('node:fs');
 
-function readApiKey(opts) {
-  if (opts.apiKey) return String(opts.apiKey);
+function readApiKey(opts = {}) {
+  if (opts.apiKey) return String(opts.apiKey).trim();
+  const envKey = process.env.AGENT_API_KEY || process.env.MODEL_API_KEY;
+  if (envKey) return String(envKey).trim();
   const file = opts.apiKeyFile || process.env.AGENT_API_KEY_FILE || process.env.MODEL_API_KEY_FILE;
   if (file && fs.existsSync(file)) return fs.readFileSync(file, 'utf8').trim();
   return '';
+}
+
+function hasModelApiKey(opts = {}) {
+  if (readApiKey(opts)) return true;
+  const file = opts.apiKeyFile || process.env.AGENT_API_KEY_FILE || process.env.MODEL_API_KEY_FILE;
+  return Boolean(file && fs.existsSync(file));
 }
 
 /**
@@ -180,4 +188,4 @@ function parseToolArgs(tc) {
   try { return JSON.parse(raw); } catch (_) { return { _unparsed: String(raw).slice(0, 2000) }; }
 }
 
-module.exports = { createModelClient, parseToolArgs };
+module.exports = { createModelClient, parseToolArgs, hasModelApiKey };
