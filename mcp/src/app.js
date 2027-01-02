@@ -20,6 +20,9 @@ const BANNER_HELP = [
   '  /chats             list runtime-configured chat connections (live add/remove via chat_connections tool or MCP — no restart)',
   '  /image <path>      attach an image file (PNG/JPEG/WebP/GIF) to send with your next message',
   '  /timestamps (/ts)  toggle HH:MM:SS timestamps on chat & tooling lines',
+  '  /scroll <up|down|top|bottom> [chat|tool|both]  scroll a pane independently (default: chat)',
+  '  /bottom            jump both panes back to newest lines (alias /tail)',
+  '  /focus <chat|tool> choose which pane PageUp/PageDown scroll (mouse wheel over a pane auto-focuses it)',
   '',
   'Screen layout (interactive terminal): top ~1/3 = tooling / system / inner reflections pane; bottom ~2/3 = chat pane.',
   '',
@@ -598,6 +601,30 @@ async function createApp(options = {}) {
           if (cmd === 'timestamps' || cmd === 'ts') {
             const on = tui.toggleTimestamps();
             tui.info('Timestamps ' + (on ? 'ON (HH:MM:SS before chat & tooling lines)' : 'OFF'));
+            return;
+          }
+          if (cmd === 'scroll') {
+            if (typeof tui.scrollPane !== 'function') { tui.info('Scrolling not supported on non-TTY frontend'); return; }
+            const a = (parts[1] || 'up').toLowerCase();
+            const which = (parts[2] || 'chat').toLowerCase();
+            if (a === 'bottom' || a === 'end' || a === 'live') { tui.scrollToBottom(which); tui.info('Pane ' + which + ' at live bottom'); return; }
+            if (a === 'top') { tui.scrollPane(which, 1000000); tui.info('Pane ' + which + ' scrolled to top'); return; }
+            const cur = tui.scrollOffsets ? tui.scrollOffsets : { chat: 0, tool: 0 };
+            if (a === 'down' || a === 'newer') tui.scrollPane(which, -3);
+            else tui.scrollPane(which, 3);
+            const after = tui.scrollOffsets || cur;
+            tui.info('Offsets: chat=' + after.chat + ' tool=' + after.tool + ' (0 = live bottom; focus: ' + after.focus + ')');
+            return;
+          }
+          if (cmd === 'bottom' || cmd === 'tail') {
+            if (typeof tui.scrollToBottom === 'function') tui.scrollToBottom('both');
+            tui.info('Both panes returned to live bottom.');
+            return;
+          }
+          if (cmd === 'focus') {
+            if (typeof tui.setPaneFocus !== 'function') { tui.info('Pane focus only on interactive TTY'); return; }
+            const f = tui.setPaneFocus(parts[1] || 'chat');
+            tui.info('Pane focus: ' + f + ' (PageUp/PageDown scrolls ' + f + '; Ctrl/Alt+PageUp/PageDown scrolls the other)');
             return;
           }
           if (cmd === 'image') {

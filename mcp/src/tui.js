@@ -54,6 +54,10 @@ function readRecentRoomMessages(logPath, maxMessages = 20) {
  * - Interactive TTY (raw-mode custom keypress editor + split viewport):
  *   - Layout: top ~1/3 = tooling / system / reflections pane; bottom ~2/3 = chat pane; input editor pinned at bottom.
  *     Viewports repaint with absolute row addressing (CSI row;1H + EL 2K) and never scroll over each other or the editor.
+ *   - Independent per-pane scrolling: mouse wheel scrolls ONLY the pane under the cursor (sets focus to that pane),
+ *     PageUp/PageDown scroll the focused pane, Ctrl/Alt+PageUp/PageDown scroll the OTHER pane without switching focus,
+ *     Shift+Up/Down scroll focused pane one line. Scrolled-up views stay anchored while new lines arrive; offset returns
+ *     to 0 at live bottom. Mouse modes (\x1b[?1000h + \x1b[?1006h) disabled on close (TUI_MOUSE=0 opts out).
  *   - Timestamps: dim HH:MM:SS shown before each chat/tool line (`/timestamps` or `/ts` toggles on/off).
  *   - Cut/yank buffer (nano-like, INTERNAL — independent of system Ctrl+C/Ctrl+V clipboard):
  *     Ctrl+W cuts word before cursor, Ctrl+K cuts current line, Ctrl+U pastes what was cut at cursor (repeatable).
@@ -133,6 +137,11 @@ function createTui(options = {}) {
       get draftLines() { return null; },
       get chatLines() { return null; },
       get toolLines() { return null; },
+      get scrollOffsets() { return { tool: 0, chat: 0, focus: 'chat' }; },
+      get paneFocus() { return 'chat'; },
+      scrollPane() { return { ok: false, reason: 'non-tty' }; },
+      scrollToBottom() { return { ok: true, tool: 0, chat: 0 }; },
+      setPaneFocus() { return 'chat'; },
       get hiddenBannerCount() { return 0; },
       close() {
         if (closed) return;
@@ -169,6 +178,18 @@ function createTui(options = {}) {
   const chatEntries = []; // { text, color, ts } — max 400
   let streamEntry = null; // active inline stream { text, color, ts } or null
   let inspectorHidden = 0;
+  // Per-pane scroll state: offset in physical wrapped lines UP from the live bottom (0 = follow newest).
+  // Keeping offset from bottom AND pinning on append keeps scrolled-up view fixed when new lines arrive.
+  let scrollTool = 0;
+  let scrollChat = 0;
+  let paneFocus = 'chat'; // 'chat' | 'tool' — keyboard PageUp/PageDown scrolls this pane independently
+  const mouseEnabled = options.mouse !== false && process.env.TUI_MOUSE !== '0';
+  const wheelStep = Number(options.wheelStep) > 0 ? Math.floor(Number(options.wheelStep)) : 3;
+  // Mouse escape sequences are split by readline's keypress parser into non-escape fragments (e.g. "64;10;5M").
+  // If not swallowed whole they would leak digits/';'/'M' into the draft editor! This state eats every fragment
+  // of an incomplete mouse sequence until its terminator arrives (with safety timeout for partial junk).
+  let mouseSwallow = null; // null | { kind: 'sgr'|'urxvt'|'x10', acc: string }
+  let mouseSwallowTimer = null;
 
   function charsOf(s) { return Array.from(s || ''); }
   function charsLen(s) { return charsOf(s).length; }
@@ -298,13 +319,31 @@ function createTui(options = {}) {
     return wrapPlainText(full, wrapW).map(line => ({ text: line, color: entry.color }));
   }
 
-  function paintEntriesPane(entries, top, rowsCount, wrapW) {
+  function flatPaneLines(which) {
+    const wrapW = wrapWidth();
+    const entries = which === 'chat' ? (streamEntry ? chatEntries.concat([streamEntry]) : chatEntries) : toolEntries;
     const flat = [];
     for (const e of entries) {
       const ls = entryPhysicalLines(e, wrapW);
       for (const l of ls) flat.push(l);
     }
-    const visible = flat.length > rowsCount ? flat.slice(flat.length - rowsCount) : flat;
+    return { flat, wrapW };
+  }
+
+  function clampOffsets(g) {
+    const tFlat = flatPaneLines('tool').flat.length;
+    const cFlat = flatPaneLines('chat').flat.length;
+    const maxT = Math.max(0, tFlat - (g.toolBottom - g.toolTop + 1));
+    const maxC = Math.max(0, cFlat - (g.chatBottom - g.chatTop + 1));
+    if (scrollTool > maxT) scrollTool = maxT;
+    if (scrollTool < 0) scrollTool = 0;
+    if (scrollChat > maxC) scrollChat = maxC;
+    if (scrollChat < 0) scrollChat = 0;
+  }
+
+  function paintEntriesPane(flat, offset, top, rowsCount) {
+    const start = Math.max(0, flat.length - rowsCount - offset);
+    const visible = flat.slice(start, start + rowsCount);
     for (let i = 0; i < rowsCount; i++) {
       const item = visible[i];
       if (item) paintRawRow(top + i, colorFnByName(item.color)(item.text));
@@ -313,16 +352,76 @@ function createTui(options = {}) {
   }
 
   function paintSeparator(g) {
-    paintRawRow(g.sepRow, ansi.dim('─'.repeat(g.wrapW)));
+    const parts = [];
+    if (scrollTool > 0) parts.push('tool ↑' + scrollTool);
+    if (scrollChat > 0) parts.push('chat ↑' + scrollChat);
+    if (!parts.length) { paintRawRow(g.sepRow, ansi.dim('─'.repeat(g.wrapW))); return; }
+    const label = ' ' + parts.join(' · ') + ' (focus: ' + paneFocus + ') ';
+    const lead = Math.min(4, g.wrapW);
+    const rest = Math.max(0, g.wrapW - lead - strWidth(label));
+    paintRawRow(g.sepRow, ansi.dim('─'.repeat(lead)) + ansi.cyan(label) + ansi.dim('─'.repeat(rest)));
   }
 
   function paintChat(g) {
-    const entries = streamEntry ? chatEntries.concat([streamEntry]) : chatEntries;
-    paintEntriesPane(entries, g.chatTop, g.chatBottom - g.chatTop + 1, g.wrapW);
+    const { flat } = flatPaneLines('chat');
+    paintEntriesPane(flat, scrollChat, g.chatTop, g.chatBottom - g.chatTop + 1);
   }
 
   function paintTool(g) {
-    paintEntriesPane(toolEntries, g.toolTop, g.toolBottom - g.toolTop + 1, g.wrapW);
+    const { flat } = flatPaneLines('tool');
+    paintEntriesPane(flat, scrollTool, g.toolTop, g.toolBottom - g.toolTop + 1);
+  }
+
+  function scrollPaneBy(which, deltaLines) {
+    // deltaLines > 0 scrolls UP into older lines; deltaLines < 0 scrolls DOWN toward newest.
+    if (which === 'both') { scrollPaneBy('tool', deltaLines); scrollPaneBy('chat', deltaLines); return true; }
+    const isTool = which === 'tool' || which === 'service';
+    const key = isTool ? 'tool' : 'chat';
+    const g = computeGeom();
+    const rowsCount = key === 'tool' ? (g.toolBottom - g.toolTop + 1) : (g.chatBottom - g.chatTop + 1);
+    const flat = flatPaneLines(key).flat;
+    const maxOffset = Math.max(0, flat.length - rowsCount);
+    const prev = key === 'tool' ? scrollTool : scrollChat;
+    const next = Math.max(0, Math.min(maxOffset, prev + deltaLines));
+    if (key === 'tool') scrollTool = next; else scrollChat = next;
+    redrawNow();
+    return true;
+  }
+
+  function scrollToBottomOf(which = 'both') {
+    if (which === 'both') { scrollTool = 0; scrollChat = 0; }
+    else if (which === 'tool' || which === 'service') scrollTool = 0;
+    else scrollChat = 0;
+    redrawNow();
+    return { ok: true, tool: scrollTool, chat: scrollChat };
+  }
+
+  function setPaneFocusTo(which) {
+    paneFocus = (which === 'tool' || which === 'service') ? 'tool' : 'chat';
+    redrawNow();
+    return paneFocus;
+  }
+
+  // Run a mutation that may append/remove physical lines; if user is scrolled up (offset > 0),
+  // compensate offset by net physical-line delta so their viewed lines stay anchored on screen.
+  function withScrollPin(which, mutate) {
+    const key = which === 'tool' ? 'tool' : 'chat';
+    const prevOffset = key === 'tool' ? scrollTool : scrollChat;
+    let beforeLen = 0, wrapW = 0;
+    if (prevOffset > 0) {
+      const f = flatPaneLines(key);
+      beforeLen = f.flat.length;
+      wrapW = f.wrapW;
+    }
+    mutate();
+    if (prevOffset > 0) {
+      const entries = key === 'chat' ? (streamEntry ? chatEntries.concat([streamEntry]) : chatEntries) : toolEntries;
+      const afterFlat = [];
+      for (const e of entries) for (const l of entryPhysicalLines(e, wrapW)) afterFlat.push(l);
+      const delta = afterFlat.length - beforeLen;
+      if (key === 'tool') scrollTool = Math.max(0, scrollTool + delta);
+      else scrollChat = Math.max(0, scrollChat + delta);
+    }
   }
 
   function drawEditorInGeom(g) {
@@ -347,6 +446,7 @@ function createTui(options = {}) {
     if (closed || inPaste) return;
     if (redrawHandle !== null) { clearTimeout(redrawHandle); redrawHandle = null; }
     const g = computeGeom();
+    clampOffsets(g);
     paintTool(g);
     paintSeparator(g);
     paintChat(g);
@@ -366,15 +466,19 @@ function createTui(options = {}) {
 
   function pushToolEntry(text, color = 'gray', tsOverride) {
     if (closed) return;
-    toolEntries.push({ text: String(text), color, ts: tsOverride || hmsNow() });
-    if (toolEntries.length > 400) toolEntries.shift();
+    withScrollPin('tool', () => {
+      toolEntries.push({ text: String(text), color, ts: tsOverride || hmsNow() });
+      if (toolEntries.length > 400) toolEntries.shift();
+    });
     redrawNow();
   }
 
   function pushChatEntry(text, color = 'green', tsOverride) {
     if (closed) return;
-    chatEntries.push({ text: String(text), color, ts: tsOverride || hmsNow() });
-    if (chatEntries.length > 400) chatEntries.shift();
+    withScrollPin('chat', () => {
+      chatEntries.push({ text: String(text), color, ts: tsOverride || hmsNow() });
+      if (chatEntries.length > 400) chatEntries.shift();
+    });
     redrawNow();
   }
 
@@ -475,6 +579,7 @@ function createTui(options = {}) {
   }
 
   function submitDraft() {
+    scrollChat = 0; // submitting a message returns chat view to live bottom
     const text = lines.join('\n');
     const attached = pendingImages.filter(im => text.includes(im.label));
     const shownLines = lines.slice();
@@ -563,10 +668,159 @@ function createTui(options = {}) {
     writeToolLineTty('(clipboard: ' + String((clip && clip.error) || 'empty') + ')', 'yellow');
   }
 
+  function clearMouseSwallowTimer() {
+    if (mouseSwallowTimer) { clearTimeout(mouseSwallowTimer); mouseSwallowTimer = null; }
+  }
+  function resetMouseSwallow() {
+    mouseSwallow = null;
+    clearMouseSwallowTimer();
+  }
+  function armMouseSwallowTimer() {
+    clearMouseSwallowTimer();
+    mouseSwallowTimer = setTimeout(() => { resetMouseSwallow(); }, 120);
+    if (mouseSwallowTimer.unref) mouseSwallowTimer.unref();
+  }
+
+  function applyWheelEvent(btnRaw, screenRow) {
+    const btn = Number(btnRaw);
+    if (!Number.isFinite(btn)) return true;
+    if ((btn & 64) === 64) {
+      const dir = (btn & 1) ? -1 : 1; // 64=up (older), 65=down (newer); modifier bits (4/8/16) don't touch bit 0
+      // Which pane does the wheel target? Screen row under the cursor when inside a pane; otherwise focused pane.
+      let target = paneFocus;
+      if (typeof screenRow === 'number' && screenRow >= 1) {
+        const g = computeGeom();
+        if (screenRow >= g.toolTop && screenRow <= g.toolBottom) { target = 'tool'; paneFocus = 'tool'; }
+        else if (screenRow >= g.chatTop && screenRow <= g.chatBottom) { target = 'chat'; paneFocus = 'chat'; }
+      }
+      scrollPaneBy(target, dir * wheelStep);
+      return true;
+    }
+    // Plain left-click (press 'M', not release 'm'): focus the pane clicked so PageUp/PageDown follow.
+    return true;
+  }
+
+  function handleMousePress(btnRaw, screenRow) {
+    const btn = Number(btnRaw);
+    if (!Number.isFinite(btn)) return;
+    if ((btn & 64) !== 0 || (btn & 3) !== 0) return; // ignore wheel (handled separately), right/middle click, motion
+    if (typeof screenRow !== 'number' || screenRow < 1) return;
+    const g = computeGeom();
+    if (screenRow >= g.toolTop && screenRow <= g.toolBottom) paneFocus = 'tool';
+    else if (screenRow >= g.chatTop && screenRow <= g.chatBottom) paneFocus = 'chat';
+    redrawNow();
+  }
+
+  function feedMouseSwallow(state, seq) {
+    if (state.kind === 'x10') {
+      state.acc += seq;
+      if (state.acc.length >= 6) {
+        // X10 is 6 bytes total: ESC [ M Cb Cx Cy (bytes >= 0x20 by protocol)
+        const btn = state.acc.charCodeAt(3) - 32;
+        const cx = state.acc.charCodeAt(4) - 32;
+        const cy = state.acc.charCodeAt(5) - 32;
+        resetMouseSwallow();
+        if ((btn & 64) === 64) applyWheelEvent(btn, cy);
+        else handleMousePress(btn, cy);
+      }
+      return true;
+    }
+    state.acc += seq;
+    if (state.kind === 'sgr') {
+      const body = state.acc.slice(3);
+      const m = body.match(/^([0-9;]*)([Mm])$/);
+      if (m || /[Mm]/.test(body)) {
+        resetMouseSwallow();
+        if (m) {
+          const parts = m[1].split(';').map(Number);
+          if ((parts[0] & 64) === 64) applyWheelEvent(parts[0], parts[2]);
+          else if (m[2] === 'M') handleMousePress(parts[0], parts[2]);
+        }
+        return true;
+      }
+      // Overlong garbage guard — never swallow forever:
+      if (state.acc.length > 40 || !/^\x1b\[<[0-9;]*$/.test(state.acc)) { resetMouseSwallow(); }
+      return true;
+    }
+    // urxvt: ESC [ btn ; x ; y M
+    if (state.acc.endsWith('M')) {
+      const m = state.acc.match(/^\x1b\[([0-9]+);([0-9]+);([0-9]+)M$/);
+      resetMouseSwallow();
+      if (m) {
+        const rawBtn = Number(m[1]);
+        const btn = rawBtn >= 32 ? rawBtn - 32 : rawBtn;
+        if ((btn & 64) === 64) applyWheelEvent(btn, Number(m[3]));
+        else handleMousePress(btn, Number(m[3]));
+      }
+      return true;
+    }
+    if (state.acc.length > 30 || !/^\x1b\[[0-9;]*$/.test(state.acc)) resetMouseSwallow();
+    return true;
+  }
+
+  function handleMouseKeypress(str, key, seq) {
+    if (!mouseEnabled) return false;
+    if (mouseSwallow) {
+      armMouseSwallowTimer();
+      return feedMouseSwallow(mouseSwallow, seq);
+    }
+    // SGR mouse: ESC [ < b ; x ; y (M|m)
+    if (seq.startsWith('\x1b[<')) {
+      const body = seq.slice(3);
+      const m = body.match(/^([0-9]+);([0-9]+);([0-9]+)([Mm])$/);
+      if (m) {
+        const btn = Number(m[1]);
+        if ((btn & 64) === 64) applyWheelEvent(btn, Number(m[3]));
+        else if (m[4] === 'M') handleMousePress(btn, Number(m[3]));
+        return true;
+      }
+      // Incomplete SGR sequence (readline broke at '<' — rest arrives in following keypresses):
+      if (/^[0-9;]*$/.test(body) && !/[Mm]/.test(body)) {
+        mouseSwallow = { kind: 'sgr', acc: seq };
+        armMouseSwallowTimer();
+        return true;
+      }
+      return false;
+    }
+    // Classic X10 mouse: ESC [ M Cb Cx Cy — readline emits "\x1b[M" alone then each byte separately!
+    if (seq.startsWith('\x1b[M')) {
+      const tail = seq.slice(3);
+      if (tail.length === 0 || (/^[\x20-\x7e]{1,3}$/.test(tail) && tail.length < 3)) {
+        mouseSwallow = { kind: 'x10', acc: seq };
+        armMouseSwallowTimer();
+        return true;
+      }
+      if (tail.length >= 3 && /^[\x20-\x7e]{3}/.test(tail)) {
+        const btn = tail.charCodeAt(0) - 32;
+        const cy = tail.charCodeAt(2) - 32;
+        if ((btn & 64) === 64) applyWheelEvent(btn, cy);
+        else handleMousePress(btn, cy);
+        return true;
+      }
+    }
+    // urxvt partial prefix (readline breaks at second ';' producing "\x1b[96;30"):
+    if (/^\x1b\[[0-9]+;[0-9]+$/.test(seq) && seq.length <= 24) {
+      mouseSwallow = { kind: 'urxvt', acc: seq };
+      armMouseSwallowTimer();
+      return true;
+    }
+    // urxvt mouse: ESC [ Cb ; Cx ; Cy M (first param is 32+btn, wheel up >= 96)
+    if (/^\x1b\[[0-9]+;[0-9]+;[0-9]+M$/.test(seq)) {
+      const m = seq.match(/^\x1b\[([0-9]+);([0-9]+);([0-9]+)M$/);
+      const rawBtn = Number(m[1]);
+      const btn = rawBtn >= 32 ? rawBtn - 32 : rawBtn;
+      if ((btn & 64) === 64) applyWheelEvent(btn, Number(m[3]));
+      else handleMousePress(btn, Number(m[3]));
+      return true;
+    }
+    return false;
+  }
+
   function onKeypress(str, key) {
     if (closed) return;
     key = key || {};
     const seq = key.sequence || str || '';
+    if (handleMouseKeypress(str, key, seq)) return;
 
     if (key.name === 'paste-start') {
       inPaste = true;
@@ -616,6 +870,18 @@ function createTui(options = {}) {
       else submitDraft();
       return;
     }
+
+    if (key.name === 'pageup' || key.name === 'pagedown') {
+      const dir = key.name === 'pageup' ? 1 : -1; // pageup = older (+offset), pagedown = newer (-offset)
+      const target = (key.meta || key.ctrl) ? (paneFocus === 'chat' ? 'tool' : 'chat') : paneFocus;
+      const rows = target === 'tool'
+        ? Math.max(1, computeGeom().toolBottom - computeGeom().toolTop)
+        : Math.max(1, computeGeom().chatBottom - computeGeom().chatTop);
+      scrollPaneBy(target, dir * rows);
+      return;
+    }
+    if (key.name === 'up' && key.shift && !key.ctrl && !key.meta) { scrollPaneBy(paneFocus, 1); return; }
+    if (key.name === 'down' && key.shift && !key.ctrl && !key.meta) { scrollPaneBy(paneFocus, -1); return; }
 
     if (key.name === 'up') {
       if (curRow > 0) { curRow -= 1; curCol = Math.min(curCol, charsLen(lines[curRow])); redrawNow(); }
@@ -714,8 +980,10 @@ function createTui(options = {}) {
       inspectorHidden += 1;
       return false;
     }
-    toolEntries.push({ text: clean, color: 'yellow', ts: hmsNow() });
-    if (toolEntries.length > 400) toolEntries.shift();
+    withScrollPin('tool', () => {
+      toolEntries.push({ text: clean, color: 'yellow', ts: hmsNow() });
+      if (toolEntries.length > 400) toolEntries.shift();
+    });
     return true;
   }
 
@@ -724,10 +992,12 @@ function createTui(options = {}) {
     const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
     const linesOut = text.split(/\r?\n/).filter(l => l.length);
     if (linesOut.length) {
-      for (const l of linesOut) {
-        toolEntries.push({ text: l, color: 'gray', ts: hmsNow() });
-      }
-      if (toolEntries.length > 400) toolEntries.splice(0, toolEntries.length - 400);
+      withScrollPin('tool', () => {
+        for (const l of linesOut) {
+          toolEntries.push({ text: l, color: 'gray', ts: hmsNow() });
+        }
+        if (toolEntries.length > 400) toolEntries.splice(0, toolEntries.length - 400);
+      });
       scheduleRedraw();
     }
     if (typeof enc === 'function') { try { enc(); } catch (_) {} }
@@ -763,6 +1033,7 @@ function createTui(options = {}) {
   if (input.resume) input.resume();
   readline.emitKeypressEvents(input);
   rawOutWrite('\x1b[?2004h'); // enable bracketed paste in terminal emulator
+  if (mouseEnabled) rawOutWrite('\x1b[?1000h\x1b[?1006h'); // enable mouse button reporting + SGR coords so wheel can scroll panes independently
   if (options.clearScreenOnStart !== false) rawOutWrite('\x1b[2J\x1b[H');
 
   resizeListener = () => { redrawNow(); };
@@ -788,6 +1059,7 @@ function createTui(options = {}) {
     closed = true;
     if (redrawHandle !== null) { clearTimeout(redrawHandle); redrawHandle = null; }
     if (errFlushTimer) { clearTimeout(errFlushTimer); errFlushTimer = null; }
+    resetMouseSwallow();
     input.removeListener('keypress', onKeypress);
     input.removeListener('end', onInputEnd);
     if (resizeListener && output.removeListener) output.removeListener('resize', resizeListener);
@@ -796,6 +1068,7 @@ function createTui(options = {}) {
       if (process.stderr.write === hookedStderrWrite) process.stderr.write = origStderrWrite;
       if (errCarry) { try { origStderrWrite.call(process.stderr, errCarry); } catch (_) {} errCarry = ''; }
     }
+    if (mouseEnabled) { try { rawOutWrite('\x1b[?1006l\x1b[?1000l'); } catch (_) {} } // disable SGR + button mouse tracking
     try { rawOutWrite('\x1b[?2004l'); } catch (_) {} // disable bracketed paste
     try { rawOutWrite('\x1b[' + ((Number(output.rows) || 40)) + ';1H\n'); } catch (_) {}
     if (input.setRawMode) {
@@ -837,9 +1110,13 @@ function createTui(options = {}) {
     },
     endStream() {
       if (!streamEntry) return;
-      chatEntries.push(streamEntry);
-      if (chatEntries.length > 400) chatEntries.shift();
-      streamEntry = null;
+      // streamEntry is already part of flatPaneLines('chat'), so moving it into chatEntries is length-neutral
+      // unless the 400-entry ring cap shifts entries off the top (in which case pin compensates removed top lines):
+      withScrollPin('chat', () => {
+        chatEntries.push(streamEntry);
+        if (chatEntries.length > 400) chatEntries.shift();
+        streamEntry = null;
+      });
       redrawNow();
     },
     attachImageFile(filePath) {
@@ -859,6 +1136,7 @@ function createTui(options = {}) {
         chatEntries.push({ text: String(e.text), color: e.color || 'green', ts: e.ts || hmsNow() });
       }
       if (chatEntries.length > 400) chatEntries.splice(0, chatEntries.length - 400);
+      scrollChat = 0; // seeding replaces initial view — start at live bottom
       redrawNow();
       return { ok: true, seeded: entries.length };
     },
@@ -866,6 +1144,11 @@ function createTui(options = {}) {
     get draftLines() { return lines.slice(); },
     get chatLines() { return chatEntries.map(e => e.text); },
     get toolLines() { return toolEntries.map(e => e.text); },
+    get scrollOffsets() { return { tool: scrollTool, chat: scrollChat, focus: paneFocus }; },
+    get paneFocus() { return paneFocus; },
+    scrollPane(which = paneFocus, lines = wheelStep) { return scrollPaneBy(which, Number(lines) || 0); },
+    scrollToBottom(which = 'both') { return scrollToBottomOf(which); },
+    setPaneFocus(which) { return setPaneFocusTo(which); },
     get hiddenBannerCount() { return inspectorHidden; },
     close() { closeInternal(); },
   };
