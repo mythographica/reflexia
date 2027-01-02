@@ -32,6 +32,7 @@ const BANNER_HELP = [
   '  Ctrl+W             cut word before cursor into INTERNAL cut buffer (not OS clipboard)',
   '  Ctrl+U / Ctrl+K    cut current line into INTERNAL cut buffer',
   '  Ctrl+Y             paste from INTERNAL cut buffer at cursor (repeatable — independent of Ctrl+C/Ctrl+V)',
+  '  Ctrl+Left / Right  move cursor word by word (also Alt+Left/Right, Alt+B/F)',
   '  Ctrl+V             paste image from clipboard (attaches [Image #N]) or paste text from system clipboard',
   '  Multi-line paste   pasting text with newlines inserts lines into draft, never fires per-line turns',
   '  /seat <local|self|k185|strata>  where plain messages go (default: local = shared local room file; self = direct private turn)',

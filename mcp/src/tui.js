@@ -61,6 +61,7 @@ function readRecentRoomMessages(logPath, maxMessages = 20) {
  *   - Timestamps: dim HH:MM:SS shown before each chat/tool line (`/timestamps` or `/ts` toggles on/off).
  *   - Cut/yank buffer (nano-like, INTERNAL — independent of system Ctrl+C/Ctrl+V clipboard):
  *     Ctrl+W cuts word before cursor, Ctrl+K cuts current line, Ctrl+U pastes what was cut at cursor (repeatable).
+ *   - Word-wise cursor motion: Ctrl+Left / Ctrl+Right (and Alt+Left / Alt+Right, Alt+B / Alt+F) jump by words.
  *   - Multi-line draft editing: Ctrl+J, Alt+Enter or Shift+Enter insert newline WITHOUT submitting; Enter submits once.
  *   - Bracketed paste (\x1b[200~ ... \x1b[201~): pasted newlines NEVER submit separate turns — inserted into draft as lines.
  *   - Ctrl+V: reads OS clipboard via xclip / wl-paste — image clipboard becomes multimodal attachment `[Image #N]`
@@ -574,6 +575,42 @@ function createTui(options = {}) {
     redrawNow();
   }
 
+  function isSpaceCh(ch) { return /\s/.test(ch); }
+
+  // Nano / readline word motion: skip whitespace then word characters (lands on start of target word).
+  // Crosses line boundaries in multi-line drafts naturally.
+  function moveWordLeft() {
+    if (curCol === 0) {
+      if (curRow === 0) { redrawNow(); return; }
+      curRow -= 1;
+      curCol = charsLen(lines[curRow]);
+    }
+    let chars = charsOf(lines[curRow]);
+    while (curCol > 0 && isSpaceCh(chars[curCol - 1])) curCol -= 1;
+    while (curCol > 0 && !isSpaceCh(chars[curCol - 1])) curCol -= 1;
+    redrawNow();
+  }
+
+  function moveWordRight() {
+    let chars = charsOf(lines[curRow]);
+    let len = chars.length;
+    if (curCol < len) {
+      while (curCol < len && !isSpaceCh(chars[curCol])) curCol += 1;
+      while (curCol < len && isSpaceCh(chars[curCol])) curCol += 1;
+      if (curCol < len) { redrawNow(); return; }
+    }
+    // Reached end of current line -> next line's first non-whitespace character (if any)
+    while (curRow < lines.length - 1) {
+      curRow += 1;
+      curCol = 0;
+      chars = charsOf(lines[curRow]);
+      len = chars.length;
+      while (curCol < len && isSpaceCh(chars[curCol])) curCol += 1;
+      if (curCol < len) break; // landed on first word of a non-empty line
+    }
+    redrawNow();
+  }
+
   function writeToolLineTty(text, colorName = 'gray') {
     pushToolEntry(text, colorName);
   }
@@ -893,6 +930,16 @@ function createTui(options = {}) {
       else historyDown();
       return;
     }
+    if ((key.ctrl || key.meta) && !key.shift && (key.name === 'left' || key.name === 'right')) {
+      if (key.name === 'left') moveWordLeft(); else moveWordRight();
+      return;
+    }
+    // Alt+B / Alt+F word motion (readline / nano-style fallback for terminals that bind Ctrl+Arrow to Home/End)
+    if (key.meta && !key.ctrl && (key.name === 'b' || key.name === 'f') && !key.shift) {
+      if (key.name === 'b') moveWordLeft(); else moveWordRight();
+      return;
+    }
+
     if (key.name === 'left') {
       if (curCol > 0) curCol -= 1;
       else if (curRow > 0) { curRow -= 1; curCol = charsLen(lines[curRow]); }

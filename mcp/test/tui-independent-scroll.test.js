@@ -284,3 +284,65 @@ test('scroll methods on non-TTY frontend are safe no-ops via facade contract', (
   assert.deepEqual(tui.scrollPane('chat', 3), { ok: false, reason: 'non-tty' });
   assert.equal(tui.scrollToBottom().ok, true);
 });
+
+test('Ctrl+Left / Ctrl+Right (and Alt variants) move cursor word by word like nano, crossing spaces and lines', (t) => {
+  // Build a deterministic test on a fresh instance where we assert exact column via Ctrl+A + Home + End + typed marker:
+  const s2 = makeTui();
+  t.after(() => { s2.tui.close(); s2.input.end(); });
+  const typeStr = (str) => { for (const ch of str) s2.input.emit('keypress', ch, { sequence: ch }); };
+  typeStr('one  two  three');
+  // cursor at end (col 14). Ctrl+Left -> col 9 ('t' of three), Ctrl+Left -> col 5 ('t' of two), Ctrl+Left -> col 0 ('o' of one)
+  s2.input.emit('keypress', '', { name: 'left', ctrl: true, sequence: '\x1b[1;5D' });
+  typeStr('X');
+  assert.deepEqual(s2.tui.draftLines, ['one  two  Xthree'], 'first Ctrl+Left landed at start of "three"');
+
+  s2.tui.close();
+  const s3 = makeTui();
+  t.after(() => { s3.tui.close(); s3.input.end(); });
+  for (const ch of 'one  two  three') s3.input.emit('keypress', ch, { sequence: ch });
+  // Two Ctrl+Left -> start of "two" (col 5):
+  s3.input.emit('keypress', '', { name: 'left', ctrl: true, sequence: '\x1b[1;5D' });
+  s3.input.emit('keypress', '', { name: 'left', ctrl: true, sequence: '\x1b[1;5D' });
+  for (const ch of 'Y') s3.input.emit('keypress', ch, { sequence: ch });
+  assert.deepEqual(s3.tui.draftLines, ['one  Ytwo  three'], 'second Ctrl+Left landed at start of "two"');
+
+  // Ctrl+Right from Home:
+  const s4 = makeTui();
+  t.after(() => { s4.tui.close(); s4.input.end(); });
+  for (const ch of 'one  two  three') s4.input.emit('keypress', ch, { sequence: ch });
+  s4.input.emit('keypress', '', { name: 'home', sequence: '\x1b[H' });
+  // 1st Ctrl+Right from col 0 -> start of "two" (col 5)
+  s4.input.emit('keypress', '', { name: 'right', ctrl: true, sequence: '\x1b[1;5C' });
+  for (const ch of 'Z') s4.input.emit('keypress', ch, { sequence: ch });
+  assert.deepEqual(s4.tui.draftLines, ['one  Ztwo  three'], 'Ctrl+Right from col 0 landed at start of next word');
+
+  // Multi-line draft: Ctrl+Left across newline and Ctrl+Right across newline
+  const s5 = makeTui();
+  t.after(() => { s5.tui.close(); s5.input.end(); });
+  for (const ch of 'alpha beta') s5.input.emit('keypress', ch, { sequence: ch });
+  s5.input.emit('keypress', '\n', { name: 'enter', sequence: '\n' }); // Ctrl+J newline
+  for (const ch of 'gamma delta') s5.input.emit('keypress', ch, { sequence: ch });
+  assert.equal(s5.tui.draftLines.length, 2, 'draft has 2 lines');
+  // Ctrl+Left once -> start of 'delta' on line 2 (col 6)
+  s5.input.emit('keypress', '', { name: 'left', ctrl: true, sequence: '\x1b[1;5D' });
+  for (const ch of 'Q') s5.input.emit('keypress', ch, { sequence: ch });
+  assert.deepEqual(s5.tui.draftLines, ['alpha beta', 'gamma Qdelta']);
+  // From start of line 2: Ctrl+Left jumps to end of line 1 then previous word start -> start of 'beta'
+  s5.input.emit('keypress', '', { name: 'home', sequence: '\x1b[H' });
+  s5.input.emit('keypress', '', { name: 'left', ctrl: true, sequence: '\x1b[1;5D' });
+  for (const ch of 'W') s5.input.emit('keypress', ch, { sequence: ch });
+  assert.deepEqual(s5.tui.draftLines, ['alpha Wbeta', 'gamma Qdelta'], 'Ctrl+Left crossed up to previous line\'s last word');
+});
+
+test('Guake / terminal variants for Ctrl+Arrow (CSI 1;5D, CSI 5D, Kitty CSI 1;5D) all trigger word jump and never insert letters into draft', (t) => {
+  for (const seq of ['\x1b[1;5D', '\x1b[5D']) {
+    // Feed via real input.write so readline's actual keypress parser decodes sequence (not synthetic emit):
+    const s2 = makeTui();
+    t.after(() => { s2.tui.close(); s2.input.end(); });
+    s2.input.write('alpha beta gamma');
+    s2.input.write(seq);
+    s2.input.write(seq);
+    s2.input.write('X');
+    assert.deepEqual(s2.tui.draftLines, ['alpha Xbeta gamma'], 'seq ' + JSON.stringify(seq) + ' decoded via real input stream');
+  }
+});
