@@ -91,7 +91,7 @@ function makeTtyInput() {
   return input;
 }
 
-test('TTY split panes: tooling in top 1/3, chat in bottom 2/3, optional timestamps, and nano-like internal cut buffer (Ctrl+W/K/U)', (t) => {
+test('TTY split panes: tooling in top 1/3, chat in bottom 2/3, optional timestamps, and internal cut buffer (Ctrl+W word, Ctrl+U/K line cut, Ctrl+Y yank)', (t) => {
   const term = createFixedScreen(30, 100);
   const input = makeTtyInput();
   let clipboardCalls = 0;
@@ -124,13 +124,17 @@ test('TTY split panes: tooling in top 1/3, chat in bottom 2/3, optional timestam
   input.write('\x17'); // Ctrl+W -> cut word before cursor
   assert.deepEqual(tui.draftLines, ['alpha beta ']);
   assert.equal(tui.cutBuffer, 'gamma');
-  input.write('\x15'); // Ctrl+U -> paste from internal cut buffer
-  input.write('\x15'); // Ctrl+U again -> repeatable paste
+  input.write('\x19'); // Ctrl+Y -> paste from internal cut buffer
+  input.write('\x19'); // Ctrl+Y again -> repeatable paste
   assert.deepEqual(tui.draftLines, ['alpha beta gammagamma']);
-  input.write('\x0b'); // Ctrl+K -> cut current line
+  input.write('\x15'); // Ctrl+U -> cut current line into internal cut buffer
   assert.deepEqual(tui.draftLines, ['']);
   assert.equal(tui.cutBuffer, 'alpha beta gammagamma');
-  input.write('\x15'); // Ctrl+U -> restore cut line text
+  input.write('\x19'); // Ctrl+Y -> restore cut line text
+  assert.deepEqual(tui.draftLines, ['alpha beta gammagamma']);
+  input.write('\x0b'); // Ctrl+K -> also cuts current line (kept as alias)
+  assert.deepEqual(tui.draftLines, ['']);
+  input.write('\x19'); // Ctrl+Y -> restore once more
   assert.deepEqual(tui.draftLines, ['alpha beta gammagamma']);
   assert.equal(clipboardCalls, 0, 'internal cut/paste buffer NEVER touches OS clipboard reader');
 

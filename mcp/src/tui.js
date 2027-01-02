@@ -854,8 +854,8 @@ function createTui(options = {}) {
     }
     if (key.ctrl && key.name === 'v') { handleCtrlV(); return; }
     if (key.ctrl && key.name === 'w') { cutWordBeforeCursor(); return; }
-    if (key.ctrl && key.name === 'k') { cutCurrentLine(); return; }
-    if (key.ctrl && key.name === 'u') { yankCutBuffer(); return; }
+    if (key.ctrl && (key.name === 'u' || key.name === 'k')) { cutCurrentLine(); return; }
+    if (key.ctrl && key.name === 'y') { yankCutBuffer(); return; }
     if (key.ctrl && key.name === 'a') { curCol = 0; redrawNow(); return; }
     if (key.ctrl && key.name === 'e') { curCol = charsLen(lines[curRow]); redrawNow(); return; }
 
