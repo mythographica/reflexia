@@ -23,12 +23,30 @@ function hasModelApiKey(opts = {}) {
  * Supports SSE streaming (content + tool_calls assembly) and plain JSON responses.
  * Single outer `finish` owns timer/abort teardown so non-200 and timeout paths never leak handles.
  */
+const VALID_EFFORTS = ['low', 'medium', 'high', 'max', 'default'];
+function normalizeEffort(val, fallback = 'high') {
+  if (val === undefined || val === null || val === '') return fallback;
+  const v = String(val).trim().toLowerCase();
+  if (v === 'off' || v === 'none' || v === 'provider') return 'default';
+  if (!VALID_EFFORTS.includes(v)) return undefined;
+  return v;
+}
+
 function createModelClient(opts = {}) {
   const url = opts.url || process.env.AGENT_MODEL_URL || process.env.MODEL_CHAT_URL || 'https://api.kimi.com/coding/v1/chat/completions';
   const model = opts.model || process.env.AGENT_MODEL || process.env.MODEL_NAME || 'k3.2-flash';
   const timeoutMs = Number(opts.timeoutMs || process.env.AGENT_MODEL_TIMEOUT_MS) > 0 ? Number(opts.timeoutMs || process.env.AGENT_MODEL_TIMEOUT_MS) : 600000;
+  let reasoningEffort = normalizeEffort(opts.reasoningEffort !== undefined ? opts.reasoningEffort : process.env.AGENT_REASONING_EFFORT, 'high');
 
-  function complete({ messages, tools = [], signal, onToken } = {}) {
+  function setEffort(next) {
+    const norm = normalizeEffort(next, undefined);
+    if (!norm) return { ok: false, error: 'Invalid effort "' + String(next) + '" — allowed: ' + VALID_EFFORTS.join(' | ') + ' (aliases: off/none/provider -> default)' };
+    reasoningEffort = norm;
+    return { ok: true, effort: reasoningEffort };
+  }
+  function getEffort() { return reasoningEffort; }
+
+  function complete({ messages, tools = [], signal, onToken, effort } = {}) {
     return new Promise((resolve, reject) => {
       const key = readApiKey(opts);
       if (!key) {
@@ -38,6 +56,8 @@ function createModelClient(opts = {}) {
       const u = new URL(url);
       const lib = u.protocol === 'http:' ? http : https;
       const payloadObj = { model, messages, stream: true, tools: tools.length ? tools : undefined };
+      const effForCall = effort !== undefined ? normalizeEffort(effort, undefined) : reasoningEffort;
+      if (effForCall && effForCall !== 'default') payloadObj.reasoning_effort = effForCall;
       if (tools.length) payloadObj.tool_choice = 'auto';
       const body = Buffer.from(JSON.stringify(payloadObj), 'utf8');
 
@@ -179,7 +199,7 @@ function createModelClient(opts = {}) {
     });
   }
 
-  return { complete, get url() { return url; }, get model() { return model; } };
+  return { complete, get url() { return url; }, get model() { return model; }, getEffort, setEffort, get reasoningEffort() { return reasoningEffort; } };
 }
 
 function parseToolArgs(tc) {

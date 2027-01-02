@@ -66,7 +66,7 @@ Prerequisites: `npm install` in `experiments/language-as-agent` (creates its `no
 | Recovered k185 modules & mailbox | `(cd experiments/k185-modules && npm test)` | 6 passed, 0 failed (mailbox `send`/`reply`/`answered` round-trip tested) |
 | Ontologia | `(cd experiments/ontologia && npm ci --ignore-scripts && npm test)` | 15 passed, 0 failed |
 | Wonder 01 (TS strip-types) | `node --test experiments/wonder-01/wonder.test.ts` | 8 passed, 0 failed |
-| `mcp/` stdio TUI + MCP brain | `(cd mcp && npm test)` | 39 passed, 0 failed (~13.0s TAP wall time with sibling `mnemographica` build — includes real external `bin/next` and `repl-tail` child spawns and burst coalescing sleeps; 3D test auto-skips if `mnemographica` build/vendor assets absent) |
+| `mcp/` stdio TUI + MCP brain | `(cd mcp && npm test)` | 41 passed, 0 failed (~12.9s TAP wall time with sibling `mnemographica` build — includes real external `bin/next` and `repl-tail` child spawns and burst coalescing sleeps; 3D test auto-skips if `mnemographica` build/vendor assets absent) |
 | Secret scan | `node scripts/check-secrets.mjs --untracked` | `findings: 0` |
 
 Python `test_*.py` in `language-as-agent` are **script-style integration scripts** (not pytest): syntax was verified via `python3 -m py_compile`, but no clean full-suite pass is claimed. Run a specific script only intentionally from `experiments/language-as-agent` (`python3 <script>.py`), checking its Docker/network prerequisites first.

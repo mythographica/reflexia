@@ -39,6 +39,7 @@ const BANNER_HELP = [
   '  @k185 <text>       send directly to k185 on chat_3 (bypasses local model)',
   '  @strata <text>     send directly to local Strata room',
   '  !<js code>         evaluate JS in this process main V8 realm (REPL — bindings: brain, peers, agent, mnemonica, mcpServer)',
+  '  /effort [low|medium|high|max|default]  show or switch model reasoning effort live (next model call uses it)',
   '  /stop              abort current model turn (AbortController)',
   '  /clear             clear conversation history (brain tools/notes stay intact)',
   '  /quit  or  /exit   close TUI, MCP server and peers and exit cleanly',
@@ -133,6 +134,7 @@ async function createApp(options = {}) {
     apiKey: options.apiKey,
     apiKeyFile: options.apiKeyFile,
     timeoutMs: options.modelTimeoutMs,
+    reasoningEffort: options.reasoningEffort,
   };
   const modelClient = options.modelClient || createModelClient(modelOpts);
 
@@ -658,6 +660,26 @@ async function createApp(options = {}) {
               ? ' (plain lines post into local room log ' + localRoomLog + ' as ' + chatPeerLabel() + ' and local agent replies into room as ' + agentRoomSeat + ')'
               : (s === 'self' ? ' (direct local model turn — not posted into room log)' : ' (messages go straight to that peer, local model not called)');
             tui.info('Default input seat is now ' + s + note);
+            return;
+          }
+          if (cmd === 'effort') {
+            const arg = (parts[1] || '').trim().toLowerCase();
+            const allowed = ['low', 'medium', 'high', 'max', 'default'];
+            if (typeof modelClient.setEffort !== 'function') {
+              // Fallback for custom modelClient wrappers without setEffort:
+              if (!arg) { tui.info('Current reasoning effort: ' + (modelClient.reasoningEffort || 'default')); return; }
+              if (!allowed.includes(arg)) { tui.error('Usage: /effort ' + allowed.join(' | ')); return; }
+              modelClient.reasoningEffort = arg;
+              tui.info('Reasoning effort set to ' + arg);
+              return;
+            }
+            if (!arg) {
+              tui.info('Reasoning effort: ' + modelClient.getEffort() + ' (options: ' + allowed.join(' | ') + ')');
+              return;
+            }
+            const r = modelClient.setEffort(arg);
+            if (!r.ok) { tui.error(r.error); return; }
+            tui.info('Reasoning effort set to ' + r.effort + (r.effort === 'default' ? ' (omits reasoning_effort — provider default)' : ' (applies starting with next model call)'));
             return;
           }
           if (cmd === 'stop') { const r = agent.stop(); tui.info('Abort requested (' + r.stopping + ')'); return; }
