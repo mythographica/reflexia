@@ -1,14 +1,31 @@
 #!/usr/bin/env bash
 # Starter for Strata on the shared Reflexia mcp runtime (profile 'strata' — fenced-js model loop on local Qwen).
-# Copy to starter-strata.sh (gitignored) or let scripts/strata-cutover.sh create and launch it for you.
+# Default data home is sibling `strata/` directory (clean dedicated home, not chat_s).
+# On first start in a fresh STRATA_HOME (no mcp-state/strata-session.json yet), it COPIES data from legacy
+# chat_s into STRATA_HOME (copy only — legacy originals are never moved or deleted by this script).
 set -euo pipefail
 cd "$(dirname "$0")"
 DIR="$PWD"
-DEFAULT_CHAT_S="$(cd "$DIR/../../chat_s" 2>/dev/null && pwd || true)"
-export STRATA_HOME="${STRATA_HOME:-$DEFAULT_CHAT_S}"
-if [ -z "$STRATA_HOME" ] || [ ! -d "$STRATA_HOME" ]; then
-  echo "STRATA_HOME directory not found — set STRATA_HOME to your existing chat_s directory." >&2
-  exit 1
+
+DEFAULT_HOME="$DIR/../../strata"
+export STRATA_HOME="${STRATA_HOME:-$DEFAULT_HOME}"
+mkdir -p "$STRATA_HOME"
+STRATA_HOME="$(cd "$STRATA_HOME" && pwd)"
+export STRATA_HOME
+
+LEGACY_HOME="${LEGACY_STRATA_HOME:-$DIR/../../chat_s}"
+if [ ! -f "$STRATA_HOME/mcp-state/strata-session.json" ] && [ -n "$LEGACY_HOME" ] && [ -d "$LEGACY_HOME" ] && [ "$(cd "$LEGACY_HOME" && pwd)" != "$STRATA_HOME" ]; then
+  echo "First start in $STRATA_HOME — importing Strata data from legacy $LEGACY_HOME (copy only; originals untouched)..."
+  [ -f "$LEGACY_HOME/state.json" ] && cp -a "$LEGACY_HOME/state.json" "$STRATA_HOME/state.json"
+  if [ -d "$LEGACY_HOME/work" ]; then
+    mkdir -p "$STRATA_HOME/work"
+    cp -a "$LEGACY_HOME/work/." "$STRATA_HOME/work/"
+  fi
+  [ -f "$LEGACY_HOME/strata.chat.log" ] && cp -a "$LEGACY_HOME/strata.chat.log" "$STRATA_HOME/strata.chat.log"
+  if [ -d "$LEGACY_HOME/mcp-state" ]; then
+    mkdir -p "$STRATA_HOME/mcp-state"
+    cp -a "$LEGACY_HOME/mcp-state/." "$STRATA_HOME/mcp-state/"
+  fi
 fi
 
 # Dedicated mcp state dir for Strata's mcp process so she NEVER shares mcp brain-state/peers files with node-kimi:
@@ -17,15 +34,14 @@ mkdir -p "$AGENT_STATE_DIR"
 
 export AGENT_PROFILE="strata"
 export STRATA_URL="${STRATA_URL:-http://127.0.0.1:8095/v1/chat/completions}"
-# Bounded active prompt cap + per-request decode cap keep local prefill/decode fast (cold 96k prefill was ~26 min):
-# Budgets derived from full 131072 context window (116880 history + ~2k system + 8192 output < 131072):
+# Generous context-window-derived budgets (116880 history + ~2k system + 8192 output inside 131072 context):
 export STRATA_CONTEXT_WINDOW="${STRATA_CONTEXT_WINDOW:-131072}"
 export STRATA_MAX_TOKENS="${STRATA_MAX_TOKENS:-8192}"
 export AGENT_FENCED_TOKEN_CAP="${AGENT_FENCED_TOKEN_CAP:-116880}"
 export STRATA_MODEL="${STRATA_MODEL:-local-qwen4-q4-k-m}"
 export STRATA_API_KEY="${STRATA_API_KEY:-}"
 
-# Her existing room log stays her chat room (continuous in-between chat history with us):
+# Her room log lives in her clean home (continuous chat history with Viktor, Kimi and guests):
 export LOCAL_ROOM_LOG="${LOCAL_ROOM_LOG:-$STRATA_HOME/strata.chat.log}"
 export AGENT_SEAT="${AGENT_SEAT:-strata}"      # her replies land in room as 'strata>' and @strata wakes her
 export PEER_CHAT_SEAT="${PEER_CHAT_SEAT:-viktor}"
@@ -33,10 +49,10 @@ export PEER_CHAT_SEAT="${PEER_CHAT_SEAT:-viktor}"
 # Loopback MCP for this Strata runtime (separate port from node-kimi's 18777):
 export MCP_PORT="${MCP_PORT:-18779}"
 
-# CDP inspector port (9229 once old chat_s/run.js has exited; override INSPECT_PORT if busy):
+# CDP inspector port (9229 once no other inspector listens on it; override INSPECT_PORT if busy):
 export INSPECT_PORT="${INSPECT_PORT:-9229}"
 
-# One-time migration snapshot path — used ONLY on first boot before <AGENT_STATE_DIR>/strata-session.json exists.
+# Optional one-time session snapshot path — leave unset for normal restarts (strata-session.json has priority).
 export STRATA_SESSION_SNAPSHOT="${STRATA_SESSION_SNAPSHOT:-}"
 
 exec node --expose-internals "--inspect=127.0.0.1:${INSPECT_PORT}" ./main.sh "$@"

@@ -60,7 +60,7 @@ async function createApp(options = {}) {
   const events = []; // ring buffer for headless/test observers
 
   const isStrataProfile = options.profile === 'strata' || process.env.AGENT_PROFILE === 'strata';
-  const strataHome = options.strataHome || process.env.STRATA_HOME || require('node:path').resolve(__dirname, '..', '..', '..', 'chat_s');
+  const strataHome = options.strataHome || process.env.STRATA_HOME || require('node:path').resolve(__dirname, '..', '..', '..', 'strata');
   const localRoomEnabled = options.localRoom !== false && process.env.AGENT_LOCAL_ROOM !== '0';
   const localRoomLog = options.localRoomLog || process.env.LOCAL_ROOM_LOG || process.env.LOCAL_CHAT_LOG || require('node:path').join(isStrataProfile ? strataHome : stateDir, isStrataProfile ? 'strata.chat.log' : 'room.chat.log');
   const agentRoomSeat = options.agentSeat || process.env.AGENT_SEAT || (isStrataProfile ? 'strata' : 'agent');

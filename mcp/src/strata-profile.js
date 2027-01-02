@@ -444,7 +444,7 @@ function restoreSessionFromSnapshot(session, snapshot, opts = {}) {
 
 function createStrataProfile(options = {}) {
   const mnem = loadMnemonica(options.mnemonica);
-  const strataHome = options.strataHome || process.env.STRATA_HOME || path.resolve(__dirname, '..', '..', '..', 'chat_s');
+  const strataHome = options.strataHome || process.env.STRATA_HOME || path.resolve(__dirname, '..', '..', '..', 'strata');
   const workDir = options.workDir || path.join(strataHome, 'work');
   const stateFile = options.stateFile || path.join(strataHome, 'state.json');
   const stateDir = options.stateDir || path.resolve(__dirname, '..', 'state');

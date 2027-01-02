@@ -364,29 +364,17 @@ Implementation lives in shared `mcp` source (no runtime imports from `chat_s` co
 - **Shutdown & toggle:** `Ctrl+C` idle clean exit (closes timers, session save, MCP, tail watchers, restores raw mode), `SIGTERM`/`SIGINT` clean close with session save, `--expose-internals` enabled by `starter-strata.sh`.
 - **Honest boundary on restored session:** skipped function closures (like `.spread` methods on `livingThoughts` items) and deep cyclic back-links are not revived as functions (paths recorded in `skipped` / `skippedTotal`); all plain data fields and the full `reflexiveBrain` graph ARE restored.
 
-### How Viktor runs the migration (one command)
+### Normal start / restart and data home
 
-Offline bridge and tests are already built and green (`npm test` **22/22**). Nothing on live Strata is touched until you run cutover:
-
-1. Run in a terminal (bash):
-   ```bash
-   cd mcp    # inside your reflexia checkout
-   bash scripts/strata-cutover.sh
-   ```
-   What the script does step by step:
-   - Finds live Strata on CDP `9229` via read-only `Runtime.evaluate` (`scripts/strata-snapshot.mjs status`).
-   - **Waits until she is NOT busy in a model turn** (polls up to 10 min — never interrupts a thought; `--now` flag skips waiting only if you explicitly choose).
-   - Captures a read-only snapshot of `session` + `reflexiveBrain` `exportGraph()` + timers metadata, and backs up `state.json` and `work/memory` (including all slots & notes) into `experiments/2027-01-01-strata-to-mcp-migration/` (outside repo, per `/code/AGENTS.md` rules — originals left intact). Re-checks `busy` right after snapshot and re-snapshots if a turn started meanwhile.
-   - Sends **graceful `SIGTERM`** to verified `run.js` PID and waits up to 15s for clean exit (aborts before launching if it doesn't exit — never blind `SIGKILL`).
-   - `exec`s `starter-strata.sh` **in your current terminal** so you get her new interactive TUI directly (ports: inspector `9229`, MCP `18779`; `STRATA_SESSION_SNAPSHOT` points to `snapshot-latest.json`, used only on first boot). If Strata was already stopped by you beforehand, the script detects that and starts from disk `state.json` + existing snapshot (if any) without killing anything.
-2. After she starts in `mcp` runtime, verify in TUI or room log: she lists her existing slots/notes/types and `session.reflexiveBrain` graph is present. Talk to her normally (`@strata` in room or plain line from your seat); she answers in fenced `js` blocks on local Qwen and posts replies as `strata>` in `strata.chat.log`.
-3. **Rollback** if anything feels wrong in the first hour: press `Ctrl+C` (clean exit with session save) or `/quit` in the new TUI, then run:
-   ```bash
-   bash scripts/strata-rollback.sh
-   ```
-   which starts original `chat_s/run.js` on the same `state.json` / slots / notes / `strata.chat.log`. Full pre-cutover `state.json` and `work/memory` backups are also in `experiments/2027-01-01-strata-to-mcp-migration/backup-latest/`.
-
-Manual start later (after first cutover, without snapshot script): `./starter-strata.sh` directly from `mcp/` (gitignored local copy, created by cutover script or via `cp starter-strata.sh.example starter-strata.sh`). For future restarts `starter-strata.sh` reads `<STRATA_HOME>/mcp-state/strata-session.json` (latest saved session) — leave `STRATA_SESSION_SNAPSHOT` unset for manual restarts so an old one-time snapshot never shadows newer state.
+Migration from `chat_s/run.js` to the shared `mcp` runtime is **complete**. Normal start and restart is simply:
+```bash
+cd mcp
+./starter-strata.sh    # copy from starter-strata.sh.example if local gitignored copy absent
+```
+- Default data home `STRATA_HOME` is the **clean sibling `strata/` directory** (`path.resolve(mcpDir, '..', '..', 'strata')`, overridable via env) — not `chat_s`. `AGENT_STATE_DIR` defaults to `<STRATA_HOME>/mcp-state/`, `LOCAL_ROOM_LOG` to `<STRATA_HOME>/strata.chat.log` (ports: MCP `18779`, CDP inspector `9229`).
+- **One-time bootstrap import on first start in a fresh `STRATA_HOME`:** if `<STRATA_HOME>/mcp-state/strata-session.json` does not exist yet and legacy `chat_s/` exists (override via `LEGACY_STRATA_HOME`), `starter-strata.sh` **copies** (`state.json`, `work/`, `strata.chat.log`, `mcp-state/`) into `STRATA_HOME` — copy only, legacy originals are never moved or deleted by the script. On subsequent starts `<STRATA_HOME>/mcp-state/strata-session.json` already exists, so bootstrap never re-copies and never overwrites newer live state.
+- `STRATA_SESSION_SNAPSHOT` should stay unset on normal restarts (latest `strata-session.json` has priority).
+- Historical one-time cutover helpers `scripts/strata-cutover.sh` and `scripts/strata-rollback.sh` were built for migrating from legacy `chat_s/run.js` (defaulting `STRATA_HOME` to legacy `chat_s`) — they are not part of normal operation once Strata lives in `strata/` home.
 
 ## Embedded Mnemographica 3D graph (`/3d/`)
 
