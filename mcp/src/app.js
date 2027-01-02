@@ -187,7 +187,7 @@ async function createApp(options = {}) {
     const combined = batch.map(b => b.text).join('\n');
     const agentMentionRe = new RegExp('@(?:' + escapeRegExp(agentRoomSeat) + '|agent|mcp-brain)\\b', 'i');
     const mentionedAgent = agentMentionRe.test(combined);
-    const mentionsOtherOnly = !mentionedAgent && /@(kimi|k185|kimi185|strata|claude)\b/i.test(combined);
+    const mentionsOtherOnly = !mentionedAgent && /@(kimi|k185|kimi185|strata|claude|grok)\b/i.test(combined);
     const fromOperator = batch.some(b => b.seat === chatPeerLabel());
     // Routing keeps two models from talking over each other (like chat_s):
     // @agent (or agentSeat) always replies; plain lines from operator seat reply unless addressed to someone else.
