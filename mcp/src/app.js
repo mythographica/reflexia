@@ -142,7 +142,7 @@ async function createApp(options = {}) {
     stateDir,
     mnemonica: options.mnemonica,
     reservedNames: new Set(BUILTIN_TOOL_NAMES),
-    asyncTimeoutMs: options.asyncTimeoutMs,
+    asyncTimeoutMs: options.asyncTimeoutMs || (Number(process.env.AGENT_TOOL_TIMEOUT_MS) > 0 ? Number(process.env.AGENT_TOOL_TIMEOUT_MS) : 90000),
     onEvent: (ev) => { events.push(ev); if (events.length > 500) events.shift(); },
     onToolsChanged: () => { if (mcpServer) mcpServer.notifyToolsChanged(); },
     getPeers: () => peers,
