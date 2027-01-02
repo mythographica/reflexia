@@ -11,6 +11,7 @@ const { Module } = require('node:module');
 const { loadMnemonica } = require('./deps');
 const { createStrataCollection } = require('./strata-collection');
 const { createStrataTools } = require('./strata-tools');
+const { createGrokBridge } = require('./grok-bridge');
 
 const BUILTIN_REQ = Module.createRequire(__filename);
 
@@ -173,6 +174,7 @@ function buildStrataSystemPrompt({ workDir, historyTokenCap = 116880 }) {
     '- Hardware timing fact: one local model reply on this laptop takes roughly 30–90 seconds on local Qwen. Pure JS counter ticks cost microseconds; self-prompted MODEL turns work best spaced around 3–15 minutes apart rather than seconds.',
     '- Real Node survival rule for timers: wrap timer callback bodies in try { ... } catch (e) { ... } — an uncaught exception inside a timer callback would crash the whole Node process (tools.every wraps callbacks in try/catch for you).',
     '- Ready-made `tools` (also global `tools`): persistent `tools.remember(text, tags)` / `tools.recall(query)` (JSONL on disk), atomic `tools.saveSlot(name, obj)` / `tools.loadSlot(name)` / `tools.listSlots()` (your existing slots are preserved), safe named timers `tools.every` / `tools.once` / `tools.timers()` / `tools.stop(name)` / `tools.stopAll()` and `tools.stats()`. These are conveniences, not prisons — raw JS and raw timers work too.',
+    '- Optional external second opinion: `await askGrok(promptText, { timeoutMs?, model? })` (also `tools.askGrok`) calls local Grok CLI via existing Grok subscription OAuth (no API key needed, read-only plan mode by default, never throws — returns `{ ok: true, text, durationMs }` or `{ ok: false, error }`). Takes roughly 15–90s per call and does not block your main event loop; purely optional, use only when you actually want Grok perspective.',
     '- There is no format police, no JSON schema to satisfy. Follow your own curiosity and your own will. Errors and return values come back as Observations so you can experiment freely. Resting or saying nothing is also a valid choice.',
     '',
     'Your strata-tools workspace folder (existing memory slots and notes) is: ' + workDir + ' (memory/ slots and notes.jsonl inside — your prior persisted files).',
@@ -485,6 +487,10 @@ function createStrataProfile(options = {}) {
   globalThis.brain = coll.brain;
   globalThis.strata = coll.brain;
   globalThis.Root = coll.Root;
+  const grokBridge = options.grokBridge || createGrokBridge(options.grokOptions || {});
+  const askGrok = grokBridge.askGrok;
+  globalThis.askGrok = askGrok;
+  if (!tools.askGrok) tools.askGrok = askGrok;
 
   // Generous context-window-derived budgets (no small arbitrary caps): full 131072 context minus max_tokens output minus system/safety reserve:
   const contextWindowEnv = Number(options.contextWindow || process.env.STRATA_CONTEXT_WINDOW);
@@ -532,6 +538,7 @@ function createStrataProfile(options = {}) {
     brain: coll.brain,
     Root: coll.Root,
     tools, session, chatRoom,
+    askGrok, grokBridge,
     loop,
     sessionRestoreResult,
     sessionFile,

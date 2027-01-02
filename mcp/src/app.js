@@ -47,7 +47,8 @@ const BANNER_HELP = [
   '  { "mcpServers": { "reflexia-brain": { "url": "<MCP_URL>" } } }',
 ].join('\n');
 
-const BUILTIN_TOOL_NAMES = BUILTIN_SPECS.map(s => s.name);
+const BUILTIN_TOOL_NAMES = [...BUILTIN_SPECS.map(s => s.name), 'ask_grok'];
+const { createGrokBridge } = require('./grok-bridge');
 
 function escapeRegExp(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
@@ -336,6 +337,7 @@ async function createApp(options = {}) {
     { name: 'read_peer', description: 'Read messages from a configured chat connection name. history=true fetches room backlog / log tail on demand (optional after byte offset for chat3) without advancing live cursor.', inputSchema: { type: 'object', properties: { target: { type: 'string' }, limit: { type: 'number' }, history: { type: 'boolean' }, after: { type: 'number' } }, required: ['target'] } },
     { name: 'tui_say', description: 'Print a line directly to the terminal TUI of this runtime (talk to the human at the terminal without invoking a model turn).', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } },
     { name: 'brain_status', description: 'Status of runtime: brain stats, model URL/name (never API key), peers status, MCP SSE client count.', inputSchema: { type: 'object', properties: {} } },
+    { name: 'ask_grok', description: 'Ask local Grok CLI (via Grok subscription OAuth, no API key needed) a question and return its text answer. Uses read-only plan permission mode by default and never throws (returns {ok, text, durationMs} or {ok:false, error}).', inputSchema: { type: 'object', properties: { prompt: { type: 'string' }, timeoutMs: { type: 'number' }, model: { type: 'string' }, permissionMode: { type: 'string', enum: ['plan', 'default'] } }, required: ['prompt'] } },
   ];
 
   function mcpToolsList() {
@@ -368,6 +370,11 @@ async function createApp(options = {}) {
         const text = String(args.text || '');
         if (tui) tui.info('[from MCP] ' + text);
         return { ok: true, deliveredToTui: Boolean(tui) };
+      }
+      case 'ask_grok': {
+        if (!options.grokBridge) options.grokBridge = createGrokBridge(options.grokOptions || {});
+        const bridgeFn = (strataProfile && strataProfile.askGrok) ? strataProfile.askGrok : options.grokBridge.askGrok;
+        return bridgeFn(args.prompt, args);
       }
       case 'brain_status':
         return {
@@ -473,6 +480,8 @@ async function createApp(options = {}) {
       localRoomLog,
       mcpBrain: brain,
       peers,
+      grokBridge: options.grokBridge,
+      grokOptions: options.grokOptions,
       onOutput: (text, meta) => deliver(text, meta),
       onChatRoomPost: (text, seat) => deliver(text, seat || agentRoomSeat),
     });
