@@ -152,7 +152,22 @@ async function createApp(options = {}) {
     onLine: (m) => {
       const connLabel = m.connection || (m.source === 'strata' ? 'strata' : 'chat_3');
       const line = '[' + connLabel + ':' + m.seat + '] ' + String(m.text).slice(0, 600);
-      if (tui) tui.peer(line, m.source === 'strata' ? 'strata' : 'chat3');
+      if (tui) {
+        // Chat pane is for conversation (local room, wake:'all', or lines mentioning this seat);
+        // background remote chatter under mention-gated wake goes dim to service pane so it neither
+        // pollutes chat nor triggers a model turn. Everything is still recorded in events/inbox/read_peer.
+        const info = peers && peers.listConnections ? peers.listConnections().find(c => c.name === connLabel) : null;
+        const ownSeat = info && info.seat ? String(info.seat) : String(agentRoomSeat || '');
+        const wakeMode = info && info.wake ? info.wake : 'off';
+        const mentionRe = ownSeat ? new RegExp('@' + escapeRegExp(ownSeat) + '\\b', 'i') : null;
+        const addressedToSeat = Boolean(mentionRe && mentionRe.test(String(m.text || '')));
+        const isLocalRoom = connLabel === 'local' || m.seat === 'strata';
+        if (isLocalRoom || wakeMode === 'all' || addressedToSeat) {
+          tui.peer(line, m.source === 'strata' ? 'strata' : 'chat3');
+        } else {
+          tui.info(line);
+        }
+      }
       events.push({ kind: 'peer-line', source: m.source, connection: connLabel, seat: m.seat, text: m.text });
       if (localRoomEnabled && connLabel === 'local' && m.seat !== agentRoomSeat && !appClosing) enqueueLocalRoomLine(m);
       else if (chatWakeEnabled && connLabel !== 'local' && !appClosing) maybeEnqueueChatWake(connLabel, m);

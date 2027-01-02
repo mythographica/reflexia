@@ -314,3 +314,31 @@ test('TTY boot seeds chat pane with latest room log messages (original timestamp
   input.write('ping after swap\r');
   await waitFor(() => app.tui.chatLines.some(l => l.includes('Fresh live reply after swap.')), 5000, 'model reply received via swapped front-end');
 });
+
+
+test('non-mentioned remote peer lines go to service pane while mentioned lines go to chat pane (mention-gated display)', async (t) => {
+  const term = createFixedScreen(30, 110);
+  const input = makeTtyInput();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reflexia-peer-display-'));
+  const extLog = path.join(dir, 'external.room.log');
+  fs.writeFileSync(extLog, '', 'utf8');
+
+  const app = await createApp({
+    headless: false, input, output: term.stream, ansi: true,
+    exitOnQuit: false, mcpPort: 0, stateDir: dir, tailRepl: false, localRoom: false,
+    chatSeat: 'node-kimi', brain3dRefreshIntervalMs: 600000,
+    modelClient: { url: 'mock://pd', model: 'm', complete: async () => ({ content: 'should not run', toolCalls: [], finishReason: 'stop' }) },
+    apiKey: 'k',
+  });
+  t.after(async () => { input.end(); await app.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+
+  await app.peers.upsertConnection({ name: 'ext-room', type: 'chatlog', path: extLog, seat: 'node-kimi', wake: 'mention', pollMs: 100 });
+  // Seek poller to EOF of empty file then append non-mentioned external chatter:
+  await sleep(150);
+  fs.appendFileSync(extLog, '2027-01-02 04:00:00 astra> unrelated PR discussion nobody asked node-kimi\n', 'utf8');
+  await waitFor(() => app.tui.toolLines.some(l => l.includes('unrelated PR discussion')), 5000, 'non-mentioned remote line routed to service pane');
+  assert.ok(!app.tui.chatLines.some(l => l.includes('unrelated PR discussion')), 'non-mentioned remote line NOT painted into chat pane');
+
+  fs.appendFileSync(extLog, '2027-01-02 04:00:05 astra> @node-kimi what is your take on this?\n', 'utf8');
+  await waitFor(() => app.tui.chatLines.some(l => l.includes('@node-kimi what is your take')), 5000, 'mentioned remote line painted in chat pane');
+});
