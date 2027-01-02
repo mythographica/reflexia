@@ -60,7 +60,7 @@ function readRecentRoomMessages(logPath, maxMessages = 20) {
  *     to 0 at live bottom. Mouse modes (\x1b[?1000h + \x1b[?1006h) disabled on close (TUI_MOUSE=0 opts out).
  *   - Timestamps: dim HH:MM:SS shown before each chat/tool line (`/timestamps` or `/ts` toggles on/off).
  *   - Cut/yank buffer (nano-like, INTERNAL — independent of system Ctrl+C/Ctrl+V clipboard):
- *     Ctrl+W cuts word before cursor, Ctrl+K cuts current line, Ctrl+U pastes what was cut at cursor (repeatable).
+ *     Ctrl+W cuts word before cursor, Ctrl+K or Ctrl+U cuts current line, Ctrl+Y yanks/pastes internal cut buffer.
  *   - Word-wise cursor motion: Ctrl+Left / Ctrl+Right (and Alt+Left / Alt+Right, Alt+B / Alt+F) jump by words.
  *   - Multi-line draft editing: Ctrl+J, Alt+Enter or Shift+Enter insert newline WITHOUT submitting; Enter submits once.
  *   - Bracketed paste (\x1b[200~ ... \x1b[201~): pasted newlines NEVER submit separate turns — inserted into draft as lines.
@@ -357,8 +357,8 @@ function createTui(options = {}) {
     if (scrollTool > 0) parts.push('tool ↑' + scrollTool);
     if (scrollChat > 0) parts.push('chat ↑' + scrollChat);
     if (!parts.length) { paintRawRow(g.sepRow, ansi.dim('─'.repeat(g.wrapW))); return; }
-    const label = ' ' + parts.join(' · ') + ' (focus: ' + paneFocus + ') ';
     const lead = Math.min(4, g.wrapW);
+    const label = clipToWidth(' ' + parts.join(' · ') + ' (focus: ' + paneFocus + ') ', Math.max(0, g.wrapW - lead));
     const rest = Math.max(0, g.wrapW - lead - strWidth(label));
     paintRawRow(g.sepRow, ansi.dim('─'.repeat(lead)) + ansi.cyan(label) + ansi.dim('─'.repeat(rest)));
   }
@@ -405,23 +405,57 @@ function createTui(options = {}) {
 
   // Run a mutation that may append/remove physical lines; if user is scrolled up (offset > 0),
   // compensate offset by net physical-line delta so their viewed lines stay anchored on screen.
+  // Identity-based viewport anchor: remember which entry object + sub-line sits at the top of the visible
+  // viewport before mutate(), then recompute its flat-line index after mutate(). Immune to BOTH lines appended
+  // at the bottom (streaming / new messages) AND entries shifted off the top of the 400-entry ring cap.
+  function entrySublineAtTop(key, offset, g) {
+    const isTool = key === 'tool';
+    const entries = isTool ? toolEntries.slice() : (streamEntry ? chatEntries.concat([streamEntry]) : chatEntries);
+    const wrapW = g.wrapW;
+    const perEntry = entries.map(e => entryPhysicalLines(e, wrapW));
+    let totalFlat = 0;
+    for (const ls of perEntry) totalFlat += ls.length;
+    const rowsCount = isTool ? (g.toolBottom - g.toolTop + 1) : (g.chatBottom - g.chatTop + 1);
+    const startFlat = Math.max(0, totalFlat - rowsCount - offset);
+    let acc = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const n = perEntry[i].length;
+      if (startFlat < acc + n) return { entry: entries[i], subIdx: startFlat - acc };
+      acc += n;
+    }
+    return null;
+  }
+
+  function flatIndexOfAnchor(key, anchor, g) {
+    if (!anchor) return null;
+    const isTool = key === 'tool';
+    const entries = isTool ? toolEntries : (streamEntry ? chatEntries.concat([streamEntry]) : chatEntries);
+    const wrapW = g.wrapW;
+    let idx = 0;
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i] === anchor.entry) return idx + anchor.subIdx;
+      idx += entryPhysicalLines(entries[i], wrapW).length;
+    }
+    return null; // anchor entry fell off the top of the ring cap -> keep offset clamped to bottom distance
+  }
+
   function withScrollPin(which, mutate) {
     const key = which === 'tool' ? 'tool' : 'chat';
     const prevOffset = key === 'tool' ? scrollTool : scrollChat;
-    let beforeLen = 0, wrapW = 0;
+    let g = null, anchor = null;
     if (prevOffset > 0) {
-      const f = flatPaneLines(key);
-      beforeLen = f.flat.length;
-      wrapW = f.wrapW;
+      g = computeGeom();
+      anchor = entrySublineAtTop(key, prevOffset, g);
     }
     mutate();
-    if (prevOffset > 0) {
-      const entries = key === 'chat' ? (streamEntry ? chatEntries.concat([streamEntry]) : chatEntries) : toolEntries;
-      const afterFlat = [];
-      for (const e of entries) for (const l of entryPhysicalLines(e, wrapW)) afterFlat.push(l);
-      const delta = afterFlat.length - beforeLen;
-      if (key === 'tool') scrollTool = Math.max(0, scrollTool + delta);
-      else scrollChat = Math.max(0, scrollChat + delta);
+    if (prevOffset > 0 && anchor) {
+      const rowsCount = key === 'tool' ? (g.toolBottom - g.toolTop + 1) : (g.chatBottom - g.chatTop + 1);
+      const totalAfter = flatPaneLines(key).flat.length;
+      const newStartFlat = flatIndexOfAnchor(key, anchor, g);
+      if (newStartFlat !== null) {
+        const nextOff = Math.max(0, totalAfter - rowsCount - newStartFlat);
+        if (key === 'tool') scrollTool = nextOff; else scrollChat = nextOff;
+      }
     }
   }
 
@@ -836,7 +870,7 @@ function createTui(options = {}) {
       }
     }
     // urxvt partial prefix (readline breaks at second ';' producing "\x1b[96;30"):
-    if (/^\x1b\[[0-9]+;[0-9]+$/.test(seq) && seq.length <= 24) {
+    if (/^\x1b\[(3[2-9]|[4-9][0-9]|1[0-2][0-9]);[0-9]+$/.test(seq) && seq.length <= 24) {
       mouseSwallow = { kind: 'urxvt', acc: seq };
       armMouseSwallowTimer();
       return true;
@@ -930,7 +964,7 @@ function createTui(options = {}) {
       else historyDown();
       return;
     }
-    if ((key.ctrl || key.meta) && !key.shift && (key.name === 'left' || key.name === 'right')) {
+    if ((key.ctrl || key.meta) && (key.name === 'left' || key.name === 'right')) {
       if (key.name === 'left') moveWordLeft(); else moveWordRight();
       return;
     }
@@ -1146,13 +1180,17 @@ function createTui(options = {}) {
     setPrompt(p) { promptLabel = String(p || 'you> '); redrawNow(); },
     beginStream(prefixLabel) {
       if (closed || streamEntry) return;
-      streamEntry = { text: String(prefixLabel || ''), color: 'green', ts: hmsNow() };
+      withScrollPin('chat', () => {
+        streamEntry = { text: String(prefixLabel || ''), color: 'green', ts: hmsNow() };
+      });
       redrawNow();
     },
     streamToken(text) {
       if (closed) return;
-      if (!streamEntry) streamEntry = { text: '', color: 'green', ts: hmsNow() };
-      streamEntry.text += String(text);
+      withScrollPin('chat', () => {
+        if (!streamEntry) streamEntry = { text: '', color: 'green', ts: hmsNow() };
+        streamEntry.text += String(text);
+      });
       scheduleRedraw();
     },
     endStream() {

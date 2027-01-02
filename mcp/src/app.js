@@ -612,10 +612,10 @@ async function createApp(options = {}) {
             const which = (parts[2] || 'chat').toLowerCase();
             if (a === 'bottom' || a === 'end' || a === 'live') { tui.scrollToBottom(which); tui.info('Pane ' + which + ' at live bottom'); return; }
             if (a === 'top') { tui.scrollPane(which, 1000000); tui.info('Pane ' + which + ' scrolled to top'); return; }
-            const cur = tui.scrollOffsets ? tui.scrollOffsets : { chat: 0, tool: 0 };
             if (a === 'down' || a === 'newer') tui.scrollPane(which, -3);
             else tui.scrollPane(which, 3);
-            const after = tui.scrollOffsets || cur;
+            const b = (typeof tui.getBackend === 'function' && tui.getBackend()) ? tui.getBackend() : tui;
+            const after = b.scrollOffsets || { chat: 0, tool: 0, focus: 'chat' };
             tui.info('Offsets: chat=' + after.chat + ' tool=' + after.tool + ' (0 = live bottom; focus: ' + after.focus + ')');
             return;
           }

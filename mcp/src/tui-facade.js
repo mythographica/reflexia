@@ -7,7 +7,7 @@ const METHODS = [
 ];
 const GETTERS = [
   'isTty', 'closed', 'timestamps', 'cutBuffer', 'pendingImages',
-  'draftLines', 'chatLines', 'toolLines', 'hiddenBannerCount',
+  'draftLines', 'chatLines', 'toolLines', 'hiddenBannerCount', 'scrollOffsets', 'paneFocus',
 ];
 
 // Dynamic delegator: reads getPrimary()/getFallback() on EVERY call/get so `current` can be swapped live:

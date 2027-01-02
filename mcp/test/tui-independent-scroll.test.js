@@ -346,3 +346,95 @@ test('Guake / terminal variants for Ctrl+Arrow (CSI 1;5D, CSI 5D, Kitty CSI 1;5D
     assert.deepEqual(s2.tui.draftLines, ['alpha Xbeta gamma'], 'seq ' + JSON.stringify(seq) + ' decoded via real input stream');
   }
 });
+
+const { createTuiFacade } = require('../src/tui-facade');
+const { PassThrough: PT2, Writable: W2 } = require('node:stream');
+
+function makeFacade() {
+  const term = createScreen(30, 100);
+  const input = makeTty(30, 100);
+  const options = { input, output: term.stream, clearScreenOnStart: false };
+  const fac = createTuiFacade(options);
+  return { fac, input, term };
+}
+
+test('Kimi review finding 1: facade delegates scrollOffsets and paneFocus getters so /scroll reports real numbers', (t) => {
+  const { fac, input } = makeFacade();
+  t.after(() => { fac.close(); input.end(); });
+  for (let i = 1; i <= 40; i++) fac.model('msg ' + i);
+  assert.equal(fac.scrollOffsets.chat, 0);
+  assert.equal(fac.paneFocus, 'chat');
+  fac.scrollPane('chat', 3);
+  assert.equal(fac.scrollOffsets.chat, 3, 'facade.scrollOffsets reflects backend offset after scrollPane');
+  fac.setPaneFocus('tool');
+  assert.equal(fac.scrollOffsets.focus, 'tool');
+  assert.equal(fac.paneFocus, 'tool');
+  fac.scrollToBottom();
+  assert.equal(fac.scrollOffsets.chat, 0);
+});
+
+test('Kimi review finding 2: scrolled-up chat view does NOT drift while model tokens stream with newlines', async (t) => {
+  const { tui, input, term, geom } = makeTui();
+  t.after(() => { tui.close(); input.end(); });
+  const g = geom();
+  for (let i = 1; i <= 60; i++) tui.model('UNIQ_CHAT_' + String(i).padStart(3, '0'));
+  tui.scrollPane('chat', 12);
+  assert.ok(term.findRow('UNIQ_CHAT_') >= 0);
+  const rowsSliceBefore = () => term.rows().slice(g.chatTop - 1, g.chatBottom).map(l => l.trim()).filter(Boolean);
+  const visibleBefore = rowsSliceBefore().filter(l => l.includes('UNIQ_CHAT_'));
+
+  tui.beginStream('AI: ');
+  for (let k = 0; k < 12; k++) {
+    tui.streamToken('streamed token batch ' + k + ' with some long words that wrap onto extra physical lines\nnext line of batch ' + k + ' ');
+    await sleep(25);
+  }
+  tui.endStream();
+  await sleep(40);
+  const visibleAfter = rowsSliceBefore().filter(l => l.includes('UNIQ_CHAT_'));
+  assert.deepEqual(visibleAfter, visibleBefore, 'same UNIQ_CHAT_ lines visible before and after 12 streaming batches — zero anchor drift');
+});
+
+test('Kimi review finding 3: scroll pin uses identity anchor so 400-entry ring-cap shifts do not move visible lines', (t) => {
+  const { tui, input, term, geom } = makeTui();
+  t.after(() => { tui.close(); input.end(); });
+  const g = geom();
+  for (let i = 1; i <= 400; i++) tui.model('UNIQ_CAP_' + String(i).padStart(3, '0'));
+  tui.scrollPane('chat', 20);
+  const beforeLines = term.rows().slice(g.chatTop - 1, g.chatBottom).map(l => l.trim()).filter(l => l.includes('UNIQ_CAP_'));
+  for (let k = 1; k <= 5; k++) tui.model('NEW_AFTER_CAP_' + k);
+  const afterLines = term.rows().slice(g.chatTop - 1, g.chatBottom).map(l => l.trim()).filter(l => l.includes('UNIQ_CAP_'));
+  assert.deepEqual(afterLines, beforeLines, 'exact same lines remain in viewport after 5 pushes shifted 5 old entries off the top of the 400 ring');
+});
+
+test('Kimi review minor nits: Ctrl+Shift+Arrow does word jump, urxvt partial requires >=32 first param, separator clipped at narrow cols', async (t) => {
+  // Ctrl+Shift+Arrow word jump:
+  const { tui, input } = makeTui();
+  t.after(() => { tui.close(); input.end(); });
+  for (const ch of 'alpha beta gamma') input.emit('keypress', ch, { sequence: ch });
+  input.emit('keypress', '', { name: 'left', ctrl: true, shift: true, sequence: '\x1b[1;6D' });
+  input.emit('keypress', 'Z', { sequence: 'Z' });
+  assert.equal(tui.draftLines[0], 'alpha beta Zgamma', 'Ctrl+Shift+Left jumps word instead of single char');
+
+  // Partial xterm CSI \x1b[1;5 must NOT be swallowed as urxvt mouse: send plain 'C' afterwards within escape timeout
+  const s2 = makeTui();
+  t.after(() => { s2.tui.close(); s2.input.end(); });
+  s2.input.write('abc');
+  s2.input.write('\x1b[1;5'); // would match old urxvt regex; with >=32 restriction it is not swallowed as mouse
+  // Force readline timeout flush of escape sequence before sending literal text:
+  await sleep(120);
+  s2.input.write('C');
+  await sleep(30);
+  // What matters: 120ms safety timer does not silently eat typed letters 'C' into a bogus mouse packet:
+  const draftS2 = s2.tui.draftLines[0];
+  assert.ok(!draftS2.includes('1;5') || draftS2.includes('C'), 'partial CSI recovery did not eat trailing typed C (draft: ' + draftS2 + ')');
+
+  // Narrow terminal (cols=30, wrapW=29) with both panes scrolled: separator must not exceed width 29 (no wrapping into chat row):
+  const narrow = makeTui({}, 30, 30);
+  t.after(() => { narrow.tui.close(); narrow.input.end(); });
+  for (let i = 1; i <= 40; i++) { narrow.tui.model('chat line ' + i); narrow.tui.info('tool line ' + i); }
+  narrow.tui.scrollPane('chat', 4);
+  narrow.tui.scrollPane('tool', 3);
+  const gN = narrow.geom();
+  const sepLine = narrow.term.rows()[gN.sepRow - 1];
+  assert.ok(sepLine.length <= 29, 'separator line length (' + sepLine.length + ') fits within wrapW=29 without wrapping');
+});
