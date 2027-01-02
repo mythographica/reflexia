@@ -46,7 +46,7 @@ function createModelClient(opts = {}) {
   }
   function getEffort() { return reasoningEffort; }
 
-  function complete({ messages, tools = [], signal, onToken, effort } = {}) {
+  function complete({ messages, tools = [], signal, onToken, effort, maxTokens } = {}) {
     return new Promise((resolve, reject) => {
       const key = readApiKey(opts);
       if (!key) {
@@ -59,6 +59,8 @@ function createModelClient(opts = {}) {
       const effForCall = effort !== undefined ? normalizeEffort(effort, undefined) : reasoningEffort;
       if (effForCall && effForCall !== 'default') payloadObj.reasoning_effort = effForCall;
       if (tools.length) payloadObj.tool_choice = 'auto';
+      const mt = Number(maxTokens);
+      if (Number.isFinite(mt) && mt > 0) payloadObj.max_tokens = Math.floor(mt);
       const body = Buffer.from(JSON.stringify(payloadObj), 'utf8');
 
       let settled = false;

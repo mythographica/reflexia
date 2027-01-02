@@ -91,3 +91,13 @@ test('TUI /effort command via /effort slash handler logic — low/high/max/defau
   assert.ok(appSrc.includes("if (cmd === 'effort')"), '/effort command handler present in app.js');
   assert.ok(appSrc.includes('/effort [low|medium|high|max|default]'), '/effort documented in BANNER_HELP');
 });
+
+test('createModelClient optional maxTokens sets max_tokens on wire and omits when unset', async (t) => {
+  const f = await startFakeModel();
+  t.after(() => new Promise(r => f.srv.close(r)));
+  const mc = createModelClient({ url: f.url, model: 'k3.2-flash', apiKey: 'test-key' });
+  await mc.complete({ messages: [{ role: 'user', content: 'a' }] });
+  assert.equal('max_tokens' in f.bodies[0], false, 'omitted by default');
+  await mc.complete({ messages: [{ role: 'user', content: 'b' }], maxTokens: 1024 });
+  assert.equal(f.bodies[1].max_tokens, 1024);
+});
